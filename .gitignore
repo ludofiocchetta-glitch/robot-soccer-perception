@@ -1,8 +1,5 @@
 __pycache__/
-*.py[cod]
-.venv/
-venv/
-*.pt
-*.pth
-*.zip
-data/
+t2_batch/
+t2_predictions/
+results/
+.env
