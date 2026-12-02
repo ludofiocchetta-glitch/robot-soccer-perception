@@ -53,13 +53,13 @@ def main():
     # training MyCNN at 8 classes (0 = background, 1..7 = objects)
     print("=== 1. Training MyCNN (8 classes) ===")
     X_cls_tr, y_cls_tr = load_classification_with_bg(
-        split_name="train", max_samples=train_limit, bg_per_image=3, streaming=True
+        split_name="train", max_samples=train_limit, bg_per_image=8, streaming=True
     )
     X_cls_va, y_cls_va = load_classification_with_bg(
-        split_name="validation", max_samples=val_limit, bg_per_image=3, streaming=True
+        split_name="valid", max_samples=val_limit, bg_per_image=8, streaming=True
     )
 
-    cnn_cls = MyCNN(epochs=args.cls_epochs, batch_size=128, lr=1e-3, class_weight="balanced")
+    cnn_cls = MyCNN(epochs=args.cls_epochs, batch_size=128, lr=1e-3, class_weight=None)
     cnn_cls.fit(X_cls_tr, y_cls_tr)
 
     val_preds_cls = cnn_cls.predict(X_cls_va)
@@ -76,7 +76,7 @@ def main():
         split="train", samples_per_box=1 if args.debug else 2, debug=args.debug
     )
     X_p_va, c_va, _, crop_va, gt_va = load_regression_split(
-        split="validation", samples_per_box=1, debug=args.debug
+        split="valid", samples_per_box=1, debug=args.debug
     )
 
     # classes in HSLVision are 1..7 -> 0..6 for one_hot_classes(..., num_classes=7)
