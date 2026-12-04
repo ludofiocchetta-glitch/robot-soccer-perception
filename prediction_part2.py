@@ -1,4 +1,5 @@
 import argparse
+import io
 import json
 import os
 from pathlib import Path
@@ -38,11 +39,10 @@ def generate_proposals(img_w: int, img_h: int, stride_ratio: float = 0.35) -> np
     - vertical (AR=0.45): Booster T2 robots, goalposts
     - horizontal (AR=1.8): L/T/X-shaped intersections viewed in perspective
     """
-    # normalized scale respect to the height of the image (riferimento 800 px)
     configs = [
         (1.0, [0.035, 0.055, 0.085, 0.13, 0.19]),   # squares
         (0.45, [0.10, 0.16, 0.26, 0.38, 0.55]),     # verticals (robot and poles)
-        (1.8, [0.03, 0.05, 0.08])                  # orizontal (line intersections)
+        (1.8, [0.03, 0.05, 0.08])                  # horizontal (line intersections)
     ]
 
     boxes = []
@@ -77,7 +77,7 @@ def nms_per_class(
     class_ids: np.ndarray,
     iou_thresh: float = 0.35
 ) -> list[int]:
-    """Apply Non-Maximum Suppression for each classes"""
+    """Apply Non-Maximum Suppression for each class"""
     keep_indices = []
     for cls_id in np.unique(class_ids):
         cls_mask = np.where(class_ids == cls_id)[0]
@@ -97,8 +97,14 @@ def nms_per_class(
 
     return keep_indices
 
-def suppress_contained_or_close(boxes: np.ndarray, scores: np.ndarray, class_ids: np.ndarray, iomin_thresh: float = 0.45) -> list[int]:
-    """delete the duplicate bounding boxes of the same class that are contained within one another or are very close (using Intersection over Minimum area)"""
+
+def suppress_contained_or_close(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    class_ids: np.ndarray,
+    iomin_thresh: float = 0.45
+) -> list[int]:
+    """delete duplicate bounding boxes of the same class contained within one another or very close"""
     keep = []
     order = np.argsort(-scores)
     for idx in order:
@@ -140,7 +146,6 @@ def detect_on_image(
 
     pred_cls, pred_probs = predict_classes_and_probs(cnn_cls, patches)
 
-    # filter background (0 class) and unsure predictions
     fg_mask = (pred_cls != BACKGROUND_CLASS_ID) & (pred_probs >= conf_thresh)
     if not np.any(fg_mask):
         return []
@@ -150,29 +155,24 @@ def detect_on_image(
     fg_cls = pred_cls[fg_mask]
     fg_scores = pred_probs[fg_mask]
 
-    # bounding box refinement with MyCNNRegressor (classes 1..7 -> 0..6)
     fg_onehot = one_hot_classes(fg_cls - 1, num_classes=7)
     offsets = cnn_reg.predict(fg_patches, fg_onehot)
     refined_boxes = decode_boxes(offsets, fg_proposals)
 
-    # clip within the borders of the image
     x1 = np.clip(refined_boxes[:, 0], 0.0, img_w - 1.0)
     y1 = np.clip(refined_boxes[:, 1], 0.0, img_h - 1.0)
     x2 = np.clip(refined_boxes[:, 0] + refined_boxes[:, 2], x1 + 1.0, float(img_w))
     y2 = np.clip(refined_boxes[:, 1] + refined_boxes[:, 3], y1 + 1.0, float(img_h))
     refined_boxes = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1)
 
-    # Non-Maximum Suppression
     keep = nms_per_class(refined_boxes, fg_scores, fg_cls, iou_thresh=nms_iou)
 
-    # suppress contained or very close duplicate boxes of the same class (IoMin)
     if len(keep) > 1:
         sub_keep = suppress_contained_or_close(
             refined_boxes[keep], fg_scores[keep], fg_cls[keep], iomin_thresh=0.45
         )
         keep = [keep[i] for i in sub_keep]
 
-    # avoid having bounding boxes of different classes overlap on the same object
     if len(keep) > 1:
         keep_boxes = refined_boxes[keep]
         keep_scores = fg_scores[keep]
@@ -194,12 +194,20 @@ def detect_on_image(
             "class_id": int(fg_cls[idx]),
             "class_name": CLASS_NAMES[int(fg_cls[idx])],
             "score": float(fg_scores[idx]),
-            "bbox": refined_boxes[idx].tolist(),  # [x, y, w, h] in pixel
+            "bbox": refined_boxes[idx].tolist(),
         })
     return detections
 
 
-def create_ls_annotation(img_class: str, img_width: int, img_height: int, bbox_x: float, bbox_y: float, bbox_w: float, bbox_h: float) -> dict:
+def create_ls_annotation(
+    img_class: str,
+    img_width: int,
+    img_height: int,
+    bbox_x: float,
+    bbox_y: float,
+    bbox_w: float,
+    bbox_h: float
+) -> dict:
     return {
         "from_name": "bbox",
         "to_name": "image",
@@ -230,15 +238,67 @@ def save_visual_inspection(img: Image.Image, detections: list[dict], out_path: P
     vis.save(out_path)
 
 
+def resolve_ls_task_ids(ls, base_url: str, batch_id: str, records: list[dict], project_id: int | None = None) -> dict[int, int]:
+    """Match each local record['task_id'] (e.g. 3451) to the real LabelStudio task ID (e.g. 14070) via image similarity."""
+    project_ids = [project_id] if project_id is not None else [p.id for p in ls.projects.list()]
+    batch_tasks = []
+    for pid in project_ids:
+        for t in ls.tasks.list(project=pid):
+            data = t.data or {}
+            if data.get("batch_id") == batch_id:
+                batch_tasks.append(t)
+        if batch_tasks:
+            break
+
+    if not batch_tasks:
+        raise RuntimeError(f"Nessun task trovato su LabelStudio con batch_id='{batch_id}'.")
+
+    print(f"Trovati {len(batch_tasks)} task su LabelStudio per '{batch_id}'. Allineamento ID in corso...")
+    local_thumbs = {
+        rec["task_id"]: np.asarray(rec["image"].resize((16, 16), Image.Resampling.BILINEAR), dtype=np.float32)
+        for rec in records
+    }
+
+    remote_thumbs = {}
+    for t in batch_tasks:
+        img_url = t.data.get("image", "")
+        if img_url.startswith("/"):
+            img_url = base_url.rstrip("/") + img_url
+        resp = ls._client_wrapper.httpx_client.get(img_url)
+        resp.raise_for_status()
+        r_img = Image.open(io.BytesIO(resp.content)).convert("RGB").resize((16, 16), Image.Resampling.BILINEAR)
+        remote_thumbs[t.id] = np.asarray(r_img, dtype=np.float32)
+
+    id_map: dict[int, int] = {}
+    used_remote = set()
+    for local_id, l_arr in local_thumbs.items():
+        best_remote_id = None
+        best_dist = float("inf")
+        for remote_id, r_arr in remote_thumbs.items():
+            if remote_id in used_remote:
+                continue
+            dist = float(np.mean(np.abs(l_arr - r_arr)))
+            if dist < best_dist:
+                best_dist = dist
+                best_remote_id = remote_id
+        used_remote.add(best_remote_id)
+        id_map[local_id] = best_remote_id
+
+    return id_map
+
+
 def main():
     parser = argparse.ArgumentParser(description="Auto-label T2 batch using trained CNN detector + regressor")
     parser.add_argument("--batch_dir", type=str, default="t2_batch")
     parser.add_argument("--out_dir", type=str, default="t2_predictions")
+    parser.add_argument("--batch_id", type=str, default="batch-282")
+    parser.add_argument("--project_id", type=int, default=None)
     parser.add_argument("--conf_thresh", type=float, default=0.95)
     parser.add_argument("--nms_iou", type=float, default=0.25)
     parser.add_argument("--upload", action="store_true", help="load also the predictions on LabelStudio")
     args = parser.parse_args()
 
+    base_url = "https://remotelabs.uniroma1.it/labelstudio"
     cnn_cls = MyCNN.load("results/part2_cnn_cls.pth")
     cnn_reg = load_regressor("results/part2_cnn_reg.pth")
 
@@ -247,18 +307,24 @@ def main():
     vis_dir = Path("results/t2_visual_inspection")
     vis_dir.mkdir(parents=True, exist_ok=True)
 
+    records = load_t2_images(args.batch_dir)
+
     ls = None
+    id_map = {rec["task_id"]: rec["task_id"] for rec in records}
     if args.upload:
         from label_studio_sdk import LabelStudio
-        api_key = os.environ.get("LS_API_KEY", "")
+        api_key = os.environ.get("LS_API_KEY", "").strip()
         if not api_key:
             raise RuntimeError("set the LS_API_KEY before using --upload.")
-        ls = LabelStudio(base_url="https://remotelabs.uniroma1.it/labelstudio", api_key=api_key)
+        ls = LabelStudio(base_url=base_url, api_key=api_key)
+        id_map = resolve_ls_task_ids(ls, base_url, args.batch_id, records, project_id=args.project_id)
+        with open(out_dir / "id_mapping.json", "w", encoding="utf-8") as f:
+            json.dump({str(k): v for k, v in id_map.items()}, f, indent=2)
 
-    records = load_t2_images(args.batch_dir)
     print(f"start inference on {len(records)} images T2...")
     for i, rec in enumerate(records):
-        task_id = rec["task_id"]
+        local_id = rec["task_id"]
+        task_id = id_map[local_id]
         img = rec["image"]
         width, height = rec["width"], rec["height"]
 
@@ -280,13 +346,11 @@ def main():
             )
             annotation_result.append(ann)
 
-        # save {task_id}_pred.json in the format required by Colab
         pred_file = out_dir / f"{task_id}_pred.json"
         with open(pred_file, "w", encoding="utf-8") as f:
             for ann in annotation_result:
                 f.write(json.dumps(ann) + "\n")
 
-        # save the first 15 images for the visual inspection
         if i < 15:
             save_visual_inspection(img, detections, vis_dir / f"t2_vis_{task_id}.png")
 
@@ -298,7 +362,7 @@ def main():
                 ground_truth=False
             )
 
-        print(f"task {task_id}: found {len(detections)} detection -> saved {pred_file.name}")
+        print(f"local {local_id} -> LS task {task_id}: found {len(detections)} detection -> saved {pred_file.name}")
 
     print(f"\n done! file ready in '{out_dir}/' and images in '{vis_dir}/'.")
 
