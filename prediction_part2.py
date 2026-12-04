@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 from regression_model import MyCNNRegressor
 import torch
+import requests
 from PIL import Image, ImageDraw
 
 from classification_model import MyCNN
@@ -264,7 +265,8 @@ def resolve_ls_task_ids(ls, base_url: str, batch_id: str, records: list[dict], p
         img_url = t.data.get("image", "")
         if img_url.startswith("/"):
             img_url = base_url.rstrip("/") + img_url
-        resp = ls._client_wrapper.httpx_client.get(img_url)
+        headers = ls._client_wrapper.get_headers() if hasattr(ls._client_wrapper, "get_headers") else {}
+        resp = requests.get(img_url, headers=headers, timeout=30)
         resp.raise_for_status()
         r_img = Image.open(io.BytesIO(resp.content)).convert("RGB").resize((16, 16), Image.Resampling.BILINEAR)
         remote_thumbs[t.id] = np.asarray(r_img, dtype=np.float32)
