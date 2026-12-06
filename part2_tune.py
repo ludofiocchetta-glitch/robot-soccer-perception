@@ -155,24 +155,27 @@ def finetune_classifier(
     cnn_cls: MyCNN,
     x_train: np.ndarray,
     y_train: np.ndarray,
-    epochs: int = 12,
-    lr: float = 1e-4,
+    epochs: int = 8,
+    lr: float = 5e-5,
     batch_size: int = 64
 ) -> tuple[MyCNN, list[float]]:
-    """in-place fine-tuning of MyCNN preserving HSLVision pre-trained weights and normalization"""
+    """in-place fine-tuning of MyCNN preserving HSLVision pre-trained weights and probability calibration"""
     x_aug, y_aug = augment_horizontal_flip_cls(x_train, y_train)
     x_tensor = cnn_cls._preprocess(x_aug, fit=False)
 
     class_to_idx = {int(c): i for i, c in enumerate(cnn_cls.classes)}
     y_idx = torch.tensor([class_to_idx[int(c)] for c in y_aug], dtype=torch.long)
 
-    # class weighting to handle background vs rare T2 classes
+    # Gentle class weights + label smoothing to prevent overconfident false positives on background tiles
     counts = np.bincount(y_idx.numpy(), minlength=len(cnn_cls.classes)).astype(np.float32)
-    weights = np.where(counts > 0, counts.sum() / (len(cnn_cls.classes) * np.maximum(counts, 1.0)), 1.0)
-    weights = np.clip(weights, 0.5, 4.0)
-    criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=cnn_cls.device))
+    weights = np.where(counts > 0, np.sqrt(counts.sum() / (len(cnn_cls.classes) * np.maximum(counts, 1.0))), 1.0)
+    weights = np.clip(weights, 0.85, 1.35)
+    criterion = nn.CrossEntropyLoss(
+        weight=torch.tensor(weights, dtype=torch.float32, device=cnn_cls.device),
+        label_smoothing=0.05
+    )
 
-    optimizer = torch.optim.Adam(cnn_cls.net.parameters(), lr=lr, weight_decay=1e-4)
+    optimizer = torch.optim.Adam(cnn_cls.net.parameters(), lr=lr, weight_decay=5e-4)
     loader = DataLoader(TensorDataset(x_tensor, y_idx), batch_size=batch_size, shuffle=True)
 
     loss_history = []
@@ -189,7 +192,7 @@ def finetune_classifier(
             total_loss += loss.item() * len(bx)
         epoch_loss = total_loss / len(x_tensor)
         loss_history.append(epoch_loss)
-        if epoch % 4 == 0 or epoch == epochs:
+        if epoch % 2 == 0 or epoch == epochs:
             print(f"  [CLS Fine-Tune] Epoch {epoch:02d}/{epochs} - Loss: {epoch_loss:.4f}")
 
     cnn_cls.net.eval()
@@ -203,8 +206,8 @@ def finetune_regressor(
     y_offsets: np.ndarray,
     crop_boxes: np.ndarray,
     gt_boxes: np.ndarray,
-    epochs: int = 15,
-    lr: float = 2e-4,
+    epochs: int = 10,
+    lr: float = 1e-4,
     batch_size: int = 64
 ) -> tuple[MyCNNRegressor, list[float]]:
     """in-place fine-tuning of MyCNNRegressor preserving HSLVision pre-trained weights"""
@@ -227,7 +230,7 @@ def finetune_regressor(
     gt_tensor = torch.tensor(g_b, dtype=torch.float32)
 
     smooth_l1 = nn.SmoothL1Loss()
-    optimizer = torch.optim.Adam(cnn_reg.net.parameters(), lr=lr, weight_decay=1e-4)
+    optimizer = torch.optim.Adam(cnn_reg.net.parameters(), lr=lr, weight_decay=5e-4)
     loader = DataLoader(
         TensorDataset(x_tensor, cls_tensor, y_tensor, crop_tensor, gt_tensor),
         batch_size=batch_size,
@@ -266,14 +269,14 @@ def finetune_regressor(
             union = pw * ph + bgt[:, 2] * bgt[:, 3] - inter + 1e-6
             iou_loss = 1.0 - (inter / union).mean()
 
-            loss = l1 + 0.5 * iou_loss
+            loss = l1 + 0.25 * iou_loss
             loss.backward()
             optimizer.step()
             total_loss += loss.item() * len(bx)
 
         epoch_loss = total_loss / len(x_tensor)
         loss_history.append(epoch_loss)
-        if epoch % 5 == 0 or epoch == epochs:
+        if epoch % 2 == 0 or epoch == epochs:
             print(f"  [REG Fine-Tune] Epoch {epoch:02d}/{epochs} - Loss: {epoch_loss:.4f}")
 
     cnn_reg.net.eval()
@@ -290,7 +293,7 @@ def save_regressor_weights(cnn_reg: MyCNNRegressor, path: str | Path) -> None:
             "state_dict": cnn_reg.net.state_dict(),
             "mean": getattr(cnn_reg, "mean", None),
             "std": getattr(cnn_reg, "std", None),
-            "lr": getattr(cnn_reg, "lr", 2e-4),
+            "lr": getattr(cnn_reg, "lr", 1e-4),
         }
         torch.save(payload, path)
 
@@ -444,13 +447,13 @@ def plot_training_losses(cls_losses: list[float], reg_losses: list[float], out_p
     axes[0].plot(range(1, len(cls_losses) + 1), cls_losses, marker="o", color="#182fa0", linewidth=2)
     axes[0].set_title("MyCNN Fine-Tuning Loss")
     axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("Weighted Cross-Entropy Loss")
+    axes[0].set_ylabel("Smoothed Cross-Entropy Loss")
     axes[0].grid(True, linestyle="--", alpha=0.5)
 
     axes[1].plot(range(1, len(reg_losses) + 1), reg_losses, marker="s", color="#ff7f0e", linewidth=2)
     axes[1].set_title("MyCNNRegressor Fine-Tuning Loss")
     axes[1].set_xlabel("Epoch")
-    axes[1].set_ylabel("Smooth L1 + 0.5 * IoU Loss")
+    axes[1].set_ylabel("Smooth L1 + 0.25 * IoU Loss")
     axes[1].grid(True, linestyle="--", alpha=0.5)
 
     plt.tight_layout()
@@ -546,8 +549,8 @@ def main():
     parser.add_argument("--batch_dir", type=str, default="t2_batch")
     parser.add_argument("--train_ratio", type=float, default=0.70)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--cls_epochs", type=int, default=12)
-    parser.add_argument("--reg_epochs", type=int, default=15)
+    parser.add_argument("--cls_epochs", type=int, default=8)
+    parser.add_argument("--reg_epochs", type=int, default=10)
     parser.add_argument("--conf_thresh", type=float, default=0.95)
     args = parser.parse_args()
 
@@ -555,7 +558,7 @@ def main():
     results_dir.mkdir(exist_ok=True)
 
     verified_records = load_verified_records(args.json_path, args.batch_dir, VERIFIED_TASK_IDS)
-    print(f"Caricati {len(verified_records)} task verificati su T2: {[r['task_id'] for r in verified_records]}")
+    print(f"loaded {len(verified_records)} verified task on T2: {[r['task_id'] for r in verified_records]}")
 
     splits = build_t2_datasets(verified_records, train_ratio=args.train_ratio, seed=args.seed)
     train_records, cls_train, reg_train = extract_split_data(splits["train"])
@@ -577,8 +580,8 @@ def main():
 
     # Fine-Tuning on T2 train split
     print("\n--- start FINE-TUNING on T2 train set ---")
-    cnn_cls, cls_losses = finetune_classifier(cnn_cls, cls_train[0], cls_train[1], epochs=args.cls_epochs, lr=1e-4)
-    cnn_reg, reg_losses = finetune_regressor(cnn_reg, *reg_train, epochs=args.reg_epochs, lr=2e-4)
+    cnn_cls, cls_losses = finetune_classifier(cnn_cls, cls_train[0], cls_train[1], epochs=args.cls_epochs, lr=5e-5)
+    cnn_reg, reg_losses = finetune_regressor(cnn_reg, *reg_train, epochs=args.reg_epochs, lr=1e-4)
 
     cnn_cls.save("results/part2_cnn_cls_ft.pth")
     save_regressor_weights(cnn_reg, "results/part2_cnn_reg_ft.pth")
@@ -599,6 +602,17 @@ def main():
     for k in zs_metrics:
         z, f = zs_metrics[k], ft_metrics[k]
         print(f"{k:<18} | {z:10.4f} | {f:10.4f} | {f - z:+10.4f}")
+
+    # Confidence threshold sensitivity sweep on Fine-Tuned model
+    print("\n=== Confidence Threshold Sweep (Fine-Tuned on T2 test set) ===")
+    print(f"{'ConfThresh':<12} | {'Precision':>10} | {'Recall':>10} | {'F1':>10} | {'mIoU':>10} | {'mAP@0.5':>10}")
+    print("-" * 74)
+    for th in (0.90, 0.95, 0.97, 0.98):
+        m_th, _ = evaluate_models(cnn_cls, cnn_reg, test_records, cls_test, reg_test, conf_thresh=th)
+        print(
+            f"{th:<12.2f} | {m_th['precision']:10.4f} | {m_th['recall']:10.4f} | "
+            f"{m_th['f1']:10.4f} | {m_th['miou']:10.4f} | {m_th['mAP_50']:10.4f}"
+        )
 
     with open(results_dir / "t2_eval_comparison.json", "w", encoding="utf-8") as f:
         json.dump(
