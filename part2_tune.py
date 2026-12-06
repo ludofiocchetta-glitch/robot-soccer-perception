@@ -114,37 +114,21 @@ def ensure_onehot(cls_arr: np.ndarray) -> np.ndarray:
     return arr.astype(np.float32)
 
 
-def _is_geometrically_plausible(det: dict) -> bool:
-    """Filter out degenerate tiny boxes and physically implausible aspect ratios"""
-    x, y, w, h = det["bbox"]
-    if w < 10.0 or h < 10.0:
-        return False
-    ar = w / max(h, 1e-6)
-    cname = str(det.get("class_name", "")).lower()
-    if "ball" in cname or "penalty" in cname:
-        return 0.40 <= ar <= 2.50
-    if "goalpost" in cname:
-        return ar <= 0.95
-    if "robot" in cname:
-        return ar <= 1.50
-    return 0.30 <= ar <= 3.30
-
-
 def run_detector(
     img,
     cnn_cls: MyCNN,
     cnn_reg: MyCNNRegressor,
-    conf_thresh: float = 0.985,
+    conf_thresh: float = 0.92,
     nms_iou: float = 0.25,
     agnostic_nms_iou: float = 0.35,
     max_dets: int = 12
 ) -> list[dict]:
-    """Run detect_on_image followed by geometric filtering, class-agnostic NMS, and top-K cap"""
+    """Run detect_on_image followed by min-size check, class-agnostic NMS, and top-K cap"""
     dets = detect_on_image(img, cnn_cls, cnn_reg, conf_thresh=conf_thresh, nms_iou=nms_iou)
     if not dets:
         return []
 
-    dets = [d for d in dets if _is_geometrically_plausible(d)]
+    dets = [d for d in dets if d["bbox"][2] >= 5.0 and d["bbox"][3] >= 5.0]
     dets = sorted(dets, key=lambda d: -float(d["score"]))
 
     kept: list[dict] = []
@@ -168,10 +152,10 @@ def mine_hard_negatives(
     patch_hw: tuple[int, int],
     target_dtype,
     scale_01: bool,
-    conf_thresh: float = 0.55,
-    max_negatives: int = 800
+    conf_thresh: float = 0.80,
+    max_negatives: int = 60,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Extract false-positive background patches from the 10 T2 train images"""
+    """Extract only high-confidence false-positive background patches from the 10 T2 train images"""
     patch_h, patch_w = patch_hw
     neg_patches = []
     for rec in train_records:
@@ -185,7 +169,7 @@ def mine_hard_negatives(
 
         img_w, img_h = pil_img.size
         gt_boxes, _ = extract_gt_boxes_labels(rec)
-        dets = detect_on_image(pil_img, cnn_cls, cnn_reg, conf_thresh=conf_thresh, nms_iou=0.45)
+        dets = detect_on_image(pil_img, cnn_cls, cnn_reg, conf_thresh=conf_thresh, nms_iou=0.40)
 
         for d in dets:
             x, y, w, h = d["bbox"]
@@ -262,8 +246,8 @@ def _train_cls_epochs(
     epochs: int,
     lr: float,
     batch_size: int,
-    bg_weight: float = 1.6,
-    stage_name: str = "Stage 1"
+    bg_weight: float = 1.05,
+    stage_name: str = "Stage 1",
 ) -> list[float]:
     x_aug, y_aug = augment_horizontal_flip_cls(x_data, y_data)
     x_tensor = cnn_cls._preprocess(x_aug, fit=False)
@@ -305,48 +289,45 @@ def finetune_classifier_with_hnm(
     train_records: list[dict],
     x_train: np.ndarray,
     y_train: np.ndarray,
-    epochs: int = 12,
-    lr: float = 6e-5,
+    epochs: int = 9,
+    lr: float = 5e-5,
     batch_size: int = 64,
 ) -> tuple[MyCNN, list[float]]:
-    """Multi-round fine-tuning with Hard Negative Mining on the 10 T2 training images"""
-    e1 = max(2, epochs // 3)
-    e2 = max(2, epochs // 3)
-    e3 = max(2, epochs - e1 - e2)
+    """Balanced 2-stage fine-tuning with proportional Hard Negative Mining"""
+    e1 = max(2, (epochs + 1) // 2)
+    e2 = max(2, epochs - e1)
 
-    all_losses = _train_cls_epochs(
+    losses_1 = _train_cls_epochs(
         cnn_cls, x_train, y_train, epochs=e1, lr=lr, batch_size=batch_size,
-        bg_weight=1.4, stage_name="Stage 1 (Initial)"
+        bg_weight=1.0, stage_name="Stage 1 (Initial)"
     )
 
     scale_01 = bool(np.issubdtype(x_train.dtype, np.floating) and float(x_train.max()) <= 1.0)
+    max_hn = max(30, int(0.5 * len(x_train)))
+    x_hn, y_hn = mine_hard_negatives(
+        train_records,
+        cnn_cls,
+        cnn_reg,
+        patch_hw=(x_train.shape[1], x_train.shape[2]),
+        target_dtype=x_train.dtype,
+        scale_01=scale_01,
+        conf_thresh=0.80,
+        max_negatives=max_hn,
+    )
+    print(f"  [HNM] Mined {len(x_hn)} hard-negative background patches (cap={max_hn}).")
+
     class_to_idx = {int(c): i for i, c in enumerate(cnn_cls.classes)}
-    x_curr, y_curr = x_train, y_train
+    if len(x_hn) > 0 and int(BACKGROUND_CLASS_ID) in class_to_idx:
+        x_combined = np.concatenate([x_train, x_hn], axis=0)
+        y_combined = np.concatenate([y_train, y_hn], axis=0)
+    else:
+        x_combined, y_combined = x_train, y_train
 
-    for rnd, (ep, lr_rnd, bg_w) in enumerate(
-        [(e2, lr * 0.8, 1.7), (e3, lr * 0.6, 1.9)], start=1
-    ):
-        x_hn, y_hn = mine_hard_negatives(
-            train_records,
-            cnn_cls,
-            cnn_reg,
-            patch_hw=(x_train.shape[1], x_train.shape[2]),
-            target_dtype=x_train.dtype,
-            scale_01=scale_01,
-            conf_thresh=0.55,
-            max_negatives=600,
-        )
-        print(f"  [HNM Round {rnd}] Mined {len(x_hn)} hard-negative background patches from T2 train images.")
-        if len(x_hn) > 0 and int(BACKGROUND_CLASS_ID) in class_to_idx:
-            x_curr = np.concatenate([x_curr, x_hn], axis=0)
-            y_curr = np.concatenate([y_curr, y_hn], axis=0)
-
-        all_losses += _train_cls_epochs(
-            cnn_cls, x_curr, y_curr, epochs=ep, lr=lr_rnd, batch_size=batch_size,
-            bg_weight=bg_w, stage_name=f"Stage {rnd + 1} + HNM"
-        )
-
-    return cnn_cls, all_losses
+    losses_2 = _train_cls_epochs(
+        cnn_cls, x_combined, y_combined, epochs=e2, lr=lr * 0.6, batch_size=batch_size,
+        bg_weight=1.05, stage_name="Stage 2 + HNM"
+    )
+    return cnn_cls, losses_1 + losses_2
 
 
 def finetune_regressor(
@@ -463,7 +444,7 @@ def evaluate_models(
     test_records: list[dict],
     cls_test: tuple,
     reg_test: tuple,
-    conf_thresh: float = 0.985,
+    conf_thresh: float = 0.92,
     iou_thresh: float = 0.50
 ) -> tuple[dict, dict[int, list[dict]]]:
     """evaluate patch-level classification/regression and full-image detection metrics"""
@@ -591,9 +572,9 @@ def plot_training_losses(cls_losses: list[float], reg_losses: list[float], out_p
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
 
     axes[0].plot(range(1, len(cls_losses) + 1), cls_losses, marker="o", color="#182fa0", linewidth=2)
-    axes[0].set_title("MyCNN Fine-Tuning Loss (with Multi-Round HNM)")
+    axes[0].set_title("MyCNN Fine-Tuning Loss (with Proportional HNM)")
     axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("Weighted Cross-Entropy Loss")
+    axes[0].set_ylabel("Cross-Entropy Loss")
     axes[0].grid(True, linestyle="--", alpha=0.5)
 
     axes[1].plot(range(1, len(reg_losses) + 1), reg_losses, marker="s", color="#ff7f0e", linewidth=2)
@@ -695,9 +676,9 @@ def main():
     parser.add_argument("--batch_dir", type=str, default="t2_batch")
     parser.add_argument("--train_ratio", type=float, default=0.70)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--cls_epochs", type=int, default=12)
+    parser.add_argument("--cls_epochs", type=int, default=9)
     parser.add_argument("--reg_epochs", type=int, default=10)
-    parser.add_argument("--conf_thresh", type=float, default=0.985)
+    parser.add_argument("--conf_thresh", type=float, default=0.92)
     args = parser.parse_args()
 
     results_dir = Path("results")
@@ -724,10 +705,10 @@ def main():
     for k, v in zs_metrics.items():
         print(f"  {k:16s}: {v:.4f}")
 
-    # Fine-Tuning on T2 train split (with 2-round Hard Negative Mining)
+    # Fine-Tuning on T2 train split (with proportional Hard Negative Mining)
     print("\n--- start FINE-TUNING on T2 train set ---")
     cnn_cls, cls_losses = finetune_classifier_with_hnm(
-        cnn_cls, cnn_reg, train_records, cls_train[0], cls_train[1], epochs=args.cls_epochs, lr=6e-5
+        cnn_cls, cnn_reg, train_records, cls_train[0], cls_train[1], epochs=args.cls_epochs, lr=5e-5
     )
     cnn_reg, reg_losses = finetune_regressor(cnn_reg, *reg_train, epochs=args.reg_epochs, lr=1e-4)
 
@@ -755,10 +736,10 @@ def main():
     print("\n=== Confidence Threshold Sweep (Fine-Tuned on T2 test set) ===")
     print(f"{'ConfThresh':<12} | {'Precision':>10} | {'Recall':>10} | {'F1':>10} | {'mIoU':>10} | {'mAP@0.5':>10}")
     print("-" * 74)
-    for th in (0.95, 0.97, 0.985, 0.99):
+    for th in (0.80, 0.85, 0.90, 0.92, 0.95, 0.97):
         m_th, _ = evaluate_models(cnn_cls, cnn_reg, test_records, cls_test, reg_test, conf_thresh=th)
         print(
-            f"{th:<12.3f} | {m_th['precision']:10.4f} | {m_th['recall']:10.4f} | "
+            f"{th:<12.2f} | {m_th['precision']:10.4f} | {m_th['recall']:10.4f} | "
             f"{m_th['f1']:10.4f} | {m_th['miou']:10.4f} | {m_th['mAP_50']:10.4f}"
         )
 
