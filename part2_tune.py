@@ -74,6 +74,10 @@ def extract_split_data(split_obj):
 
 def extract_gt_boxes_labels(rec: dict) -> tuple[np.ndarray, np.ndarray]:
     """Safely extract (N, 4) boxes and (N,) class_ids from a parsed LabelStudio record"""
+    if "bboxes" in rec and "class_ids" in rec:
+        boxes = np.asarray(rec["bboxes"], dtype=np.float32).reshape(-1, 4)
+        labels = np.asarray(rec["class_ids"], dtype=np.int64).reshape(-1)
+        return boxes, labels
     if "boxes" in rec and "labels" in rec:
         boxes = np.asarray(rec["boxes"], dtype=np.float32).reshape(-1, 4)
         labels = np.asarray(rec["labels"], dtype=np.int64).reshape(-1)
@@ -82,38 +86,6 @@ def extract_gt_boxes_labels(rec: dict) -> tuple[np.ndarray, np.ndarray]:
         boxes = np.asarray(rec["gt_boxes"], dtype=np.float32).reshape(-1, 4)
         labels = np.asarray(rec["gt_labels"], dtype=np.int64).reshape(-1)
         return boxes, labels
-
-    if isinstance(CLASS_NAMES, dict):
-        name_to_id = {str(v).strip().lower(): int(k) for k, v in CLASS_NAMES.items()}
-    else:
-        offset = 0 if len(CLASS_NAMES) == 8 else 1
-        name_to_id = {str(v).strip().lower(): i + offset for i, v in enumerate(CLASS_NAMES)}
-
-    for key in ("annotations", "objects", "targets"):
-        if key in rec:
-            anns = rec[key]
-            if not anns:
-                return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64)
-            boxes, labels = [], []
-            for a in anns:
-                b = a.get("bbox") if "bbox" in a else a.get("box")
-                c = (
-                    a.get("class_id")
-                    if "class_id" in a
-                    else a.get("label", a.get("class_name", a.get("name")))
-                )
-                if b is None or c is None:
-                    continue
-                if isinstance(c, str) and not c.strip().isdigit():
-                    cid = name_to_id[c.strip().lower()]
-                else:
-                    cid = int(c)
-                boxes.append(b)
-                labels.append(cid)
-            if not boxes:
-                return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64)
-            return np.asarray(boxes, dtype=np.float32).reshape(-1, 4), np.asarray(labels, dtype=np.int64)
-
     raise KeyError(f"ground-truth keys not found in the record. keys accessible: {list(rec.keys())}")
 
 
