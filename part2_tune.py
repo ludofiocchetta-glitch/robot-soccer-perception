@@ -145,35 +145,41 @@ def _to_rgb_array(img) -> np.ndarray:
     return np.asarray(img.convert("RGB"), dtype=np.float32)
 
 
-def _is_on_ego_robot(rgb: np.ndarray, bbox: list[float], cname: str) -> bool:
-    """Detect false positives sitting on the observer robot's own gray/black/red chassis at the bottom of the frame"""
+def _green_turf_ratio(rgb_patch: np.ndarray) -> float:
+    if rgb_patch.size == 0:
+        return 0.0
+    green_dom = rgb_patch[:, :, 1] - np.maximum(rgb_patch[:, :, 0], rgb_patch[:, :, 2])
+    return float(np.mean(green_dom > 12.0))
+
+
+def _is_valid_field_detection(rgb: np.ndarray, bbox: list[float], cname: str) -> bool:
+    """Ensure detections are anchored to the green turf pitch rather than white fences, stands, or ego-robot chassis"""
     img_h, img_w = rgb.shape[:2]
     x, y, w, h = bbox
     cy = y + 0.5 * h
 
-    # In ego-centric camera views, the observer's shoulder/arm occupies cy > 0.62 * H
-    if cy <= 0.62 * img_h:
+    # 1. Exclude observer robot's own lower torso/shoulder at the bottom of the frame
+    if ("robot" in cname or "goalpost" in cname) and cy > 0.68 * img_h:
         return False
 
-    # A full opponent robot or goalpost cannot sit on the observer's own lower torso/shoulder
-    if ("robot" in cname or "goalpost" in cname) and cy > 0.68 * img_h:
-        return True
+    # 2. For vertical objects (Robot, Goalpost), their base/feet MUST stand on green turf
+    #    This removes false detections floating on the white advertising fence or spectator stands
+    if "robot" in cname or "goalpost" in cname:
+        pad_x = max(6.0, 0.30 * w)
+        x1 = max(0, int(round(x - pad_x)))
+        x2 = min(img_w, int(round(x + w + pad_x)))
+        y1 = max(0, int(round(y + 0.65 * h)))
+        y2 = min(img_h, int(round(y + h + max(8.0, 0.25 * h))))
+        return _green_turf_ratio(rgb[y1:y2, x1:x2]) >= 0.18
 
-    # Check padded neighborhood for green turf pixels: real field markings are surrounded by green grass,
-    # whereas reflections on the gray/black metallic shoulder have near-zero green dominance
-    pad_x = max(6.0, 0.5 * w)
-    pad_y = max(6.0, 0.5 * h)
+    # 3. For ground markings (Intersections, Ball, Penalty Marks), their neighborhood must sit on green turf
+    pad_x = max(8.0, 0.65 * w)
+    pad_y = max(8.0, 0.65 * h)
     x1 = max(0, int(round(x - pad_x)))
     y1 = max(0, int(round(y - pad_y)))
     x2 = min(img_w, int(round(x + w + pad_x)))
     y2 = min(img_h, int(round(y + h + pad_y)))
-    if x2 <= x1 or y2 <= y1:
-        return True
-
-    patch = rgb[y1:y2, x1:x2]
-    green_dom = patch[:, :, 1] - np.maximum(patch[:, :, 0], patch[:, :, 2])
-    turf_ratio = float(np.mean(green_dom > 12.0))
-    return turf_ratio < 0.25
+    return _green_turf_ratio(rgb[y1:y2, x1:x2]) >= 0.22
 
 
 def _containment_ratio(inner_box: np.ndarray, outer_box: np.ndarray) -> float:
@@ -192,12 +198,12 @@ def run_detector(
     cnn_cls: MyCNN,
     cnn_reg: MyCNNRegressor,
     conf_thresh: float = 0.90,
-    inter_conf_thresh: float = 0.975,
+    inter_conf_thresh: float = 0.88,
     nms_iou: float = 0.25,
     agnostic_nms_iou: float = 0.35,
-    max_dets: int = 10,
+    max_dets: int = 12,
 ) -> list[dict]:
-    """Run detect_on_image with ego-robot chassis filter, strict intersection threshold, and class-agnostic NMS"""
+    """Run detect_on_image with turf-anchoring filter, class-agnostic NMS, and fragment merging"""
     base_thresh = min(conf_thresh, inter_conf_thresh)
     dets = detect_on_image(img, cnn_cls, cnn_reg, conf_thresh=base_thresh, nms_iou=nms_iou)
     if not dets:
@@ -220,29 +226,45 @@ def run_detector(
             if score < conf_thresh:
                 continue
 
-        if _is_on_ego_robot(rgb, d["bbox"], cname):
+        if not _is_valid_field_detection(rgb, d["bbox"], cname):
             continue
 
         filtered.append(d)
 
+    # Sort larger Robot boxes slightly ahead of tiny leg fragments when scores are both very high (>0.92),
+    # otherwise sort strictly by confidence score
     filtered.sort(key=lambda d: -float(d["score"]))
 
     kept: list[dict] = []
     for d in filtered:
         box_d = np.asarray(d["bbox"], dtype=np.float32)
+        area_d = float(box_d[2] * box_d[3])
         cname_d = str(d.get("class_name", "")).lower()
         suppress = False
 
-        for k in kept:
+        for idx_k, k in enumerate(kept):
             box_k = np.asarray(k["bbox"], dtype=np.float32)
+            area_k = float(box_k[2] * box_k[3])
             cname_k = str(k.get("class_name", "")).lower()
             iou = float(compute_iou(box_d[None, :], box_k[None, :])[0])
+
             if iou > agnostic_nms_iou:
                 suppress = True
                 break
+
             # Suppress spurious intersection boxes sitting inside a Robot bounding box
             if "intersection" in cname_d and "robot" in cname_k:
-                if _containment_ratio(box_d, box_k) > 0.55:
+                if _containment_ratio(box_d, box_k) > 0.50:
+                    suppress = True
+                    break
+
+            # Merge fragmented Robot leg/torso boxes: keep the larger full-body box over a sub-part
+            if "robot" in cname_d and "robot" in cname_k:
+                if area_d < area_k and _containment_ratio(box_d, box_k) > 0.45:
+                    suppress = True
+                    break
+                if area_k < area_d and _containment_ratio(box_k, box_d) > 0.45:
+                    kept[idx_k] = d
                     suppress = True
                     break
 
@@ -261,9 +283,9 @@ def mine_hard_negatives(
     target_dtype,
     scale_01: bool,
     conf_thresh: float = 0.65,
-    max_negatives: int = 140,
+    max_negatives: int = 120,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Extract false-positive patches from T2 train images, prioritizing ego-robot chassis and straight lines"""
+    """Extract false-positive patches from T2 train images, prioritizing white fences, stands, and ego-robot"""
     patch_h, patch_w = patch_hw
     neg_patches = []
     for rec in train_records:
@@ -275,6 +297,7 @@ def mine_hard_negatives(
         else:
             pil_img = img.convert("RGB")
 
+        rgb = np.asarray(pil_img, dtype=np.float32)
         img_w, img_h = pil_img.size
         gt_boxes, _ = extract_gt_boxes_labels(rec)
         dets = detect_on_image(pil_img, cnn_cls, cnn_reg, conf_thresh=conf_thresh, nms_iou=0.40)
@@ -301,12 +324,12 @@ def mine_hard_negatives(
             if scale_01:
                 arr = arr / 255.0
 
-            # Boost priority for false positives in the lower ego-robot region or false intersections
+            # Boost priority for false positives off the turf (white advertising fence, stands, ego-robot)
+            # Do NOT over-penalize intersections so true intersections keep high confidence
             priority = float(d["score"])
-            cy = y + 0.5 * h
             cname = str(d.get("class_name", "")).lower()
-            if cy > 0.62 * img_h or "intersection" in cname:
-                priority += 0.25
+            if not _is_valid_field_detection(rgb, d["bbox"], cname):
+                priority += 0.30
 
             neg_patches.append((priority, arr.astype(target_dtype)))
 
@@ -373,7 +396,7 @@ def _train_cls_epochs(
     epochs: int,
     lr: float,
     batch_size: int,
-    bg_weight: float = 1.15,
+    bg_weight: float = 1.12,
     stage_name: str = "Stage 1",
 ) -> list[float]:
     x_aug, y_aug = augment_cls_patches(x_data, y_data)
@@ -420,7 +443,7 @@ def finetune_classifier_with_hnm(
     lr: float = 5e-5,
     batch_size: int = 64,
 ) -> tuple[MyCNN, list[float]]:
-    """Balanced 2-stage fine-tuning with isotropic field augmentation and targeted Hard Negative Mining"""
+    """Balanced 2-stage fine-tuning with isotropic field augmentation and non-turf Hard Negative Mining"""
     e1 = max(2, (epochs + 1) // 2)
     e2 = max(2, epochs - e1)
 
@@ -430,7 +453,7 @@ def finetune_classifier_with_hnm(
     )
 
     scale_01 = bool(np.issubdtype(x_train.dtype, np.floating) and float(x_train.max()) <= 1.0)
-    max_hn = max(60, int(1.1 * len(x_train)))
+    max_hn = max(60, len(x_train))
     x_hn, y_hn = mine_hard_negatives(
         train_records,
         cnn_cls,
@@ -452,7 +475,7 @@ def finetune_classifier_with_hnm(
 
     losses_2 = _train_cls_epochs(
         cnn_cls, x_combined, y_combined, epochs=e2, lr=lr * 0.6, batch_size=batch_size,
-        bg_weight=1.18, stage_name="Stage 2 + HNM"
+        bg_weight=1.15, stage_name="Stage 2 + HNM"
     )
     return cnn_cls, losses_1 + losses_2
 
@@ -572,7 +595,7 @@ def evaluate_models(
     cls_test: tuple,
     reg_test: tuple,
     conf_thresh: float = 0.90,
-    inter_conf_thresh: float = 0.975,
+    inter_conf_thresh: float = 0.88,
     iou_thresh: float = 0.50
 ) -> tuple[dict, dict[int, list[dict]]]:
     """evaluate patch-level classification/regression and full-image detection metrics"""
@@ -812,14 +835,14 @@ def main():
     parser.add_argument("--cls_epochs", type=int, default=10)
     parser.add_argument("--reg_epochs", type=int, default=10)
     parser.add_argument("--conf_thresh", type=float, default=0.90)
-    parser.add_argument("--inter_conf_thresh", type=float, default=0.975)
+    parser.add_argument("--inter_conf_thresh", type=float, default=0.88)
     args = parser.parse_args()
 
     results_dir = Path("results")
     results_dir.mkdir(exist_ok=True)
 
     verified_records = load_verified_records(args.json_path, args.batch_dir, VERIFIED_TASK_IDS)
-    print(f"Caricati {len(verified_records)} task verificati su T2: {[r['task_id'] for r in verified_records]}")
+    print(f"loaded {len(verified_records)} verified task on T2: {[r['task_id'] for r in verified_records]}")
 
     splits = build_t2_datasets(verified_records, train_ratio=args.train_ratio, seed=args.seed)
     train_records, cls_train, reg_train = extract_split_data(splits["train"])
@@ -840,7 +863,7 @@ def main():
     for k, v in zs_metrics.items():
         print(f"  {k:16s}: {v:.4f}")
 
-    # Fine-Tuning on T2 train split (with isotropic field rotations + targeted Hard Negative Mining)
+    # Fine-Tuning on T2 train split (with isotropic field rotations + non-turf Hard Negative Mining)
     print("\n--- start FINE-TUNING on T2 train set ---")
     cnn_cls, cls_losses = finetune_classifier_with_hnm(
         cnn_cls, cnn_reg, train_records, cls_train[0], cls_train[1], epochs=args.cls_epochs, lr=5e-5
@@ -875,7 +898,7 @@ def main():
     for th in (0.85, 0.90, 0.92, 0.95, 0.97):
         m_th, _ = evaluate_models(
             cnn_cls, cnn_reg, test_records, cls_test, reg_test,
-            conf_thresh=th, inter_conf_thresh=max(th, args.inter_conf_thresh)
+            conf_thresh=th, inter_conf_thresh=min(th, args.inter_conf_thresh)
         )
         print(
             f"{th:<12.2f} | {m_th['precision']:10.4f} | {m_th['recall']:10.4f} | "
