@@ -26,11 +26,11 @@ VERIFIED_TASK_IDS = [
 ]
 
 # Detect whether decode_boxes uses center-based (cx, cy) or top-left (x, y) parameterization
-PROBE_DEC = decode_boxes(
+_PROBE_DEC = decode_boxes(
     np.array([[0.0, 0.0, np.log(0.5), 0.0]], dtype=np.float32),
     np.array([[0.0, 0.0, 100.0, 100.0]], dtype=np.float32),
 )
-USE_CENTER_PARAM = bool(PROBE_DEC[0, 0] > 1.0)
+USE_CENTER_PARAM = bool(_PROBE_DEC[0, 0] > 1.0)
 
 
 def load_verified_records(json_path: str, batch_dir: str, verified_ids: list[int]) -> list[dict]:
@@ -83,7 +83,12 @@ def extract_gt_boxes_labels(rec: dict) -> tuple[np.ndarray, np.ndarray]:
         labels = np.asarray(rec["gt_labels"], dtype=np.int64).reshape(-1)
         return boxes, labels
 
-    name_to_id = {str(v).strip().lower(): int(k) for k, v in CLASS_NAMES.items()}
+    if isinstance(CLASS_NAMES, dict):
+        name_to_id = {str(v).strip().lower(): int(k) for k, v in CLASS_NAMES.items()}
+    else:
+        offset = 0 if len(CLASS_NAMES) == 8 else 1
+        name_to_id = {str(v).strip().lower(): i + offset for i, v in enumerate(CLASS_NAMES)}
+
     for key in ("annotations", "objects", "targets"):
         if key in rec:
             anns = rec[key]
@@ -92,7 +97,11 @@ def extract_gt_boxes_labels(rec: dict) -> tuple[np.ndarray, np.ndarray]:
             boxes, labels = [], []
             for a in anns:
                 b = a.get("bbox") if "bbox" in a else a.get("box")
-                c = a.get("class_id") if "class_id" in a else a.get("label")
+                c = (
+                    a.get("class_id")
+                    if "class_id" in a
+                    else a.get("label", a.get("class_name", a.get("name")))
+                )
                 if b is None or c is None:
                     continue
                 if isinstance(c, str) and not c.strip().isdigit():
