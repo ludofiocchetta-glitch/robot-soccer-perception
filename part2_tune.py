@@ -297,13 +297,17 @@ def run_detector(
                     suppress = True
                     break
 
-            # Merge split Robot leg boxes belonging to the same player
+            # Merge split Robot leg boxes belonging to the same player (always keep the larger full-body box)
             if "robot" in cname_d and "robot" in cname_k:
+                area_d = float(box_d[2] * box_d[3])
+                area_k = float(box_k[2] * box_k[3])
                 y_ov = min(box_d[1] + box_d[3], box_k[1] + box_k[3]) - max(box_d[1], box_k[1])
                 same_player = (y_ov > 0.35 * min(box_d[3], box_k[3])) and (
                     abs(cx_d - cx_k) < 0.75 * max(box_d[2], box_k[2])
                 )
-                if same_player or _containment_ratio(box_d, box_k) > 0.40:
+                if same_player or _containment_ratio(box_d, box_k) > 0.40 or _containment_ratio(box_k, box_d) > 0.40:
+                    if area_d > area_k:
+                        kept[idx_k] = d
                     suppress = True
                     break
                 if _containment_ratio(box_k, box_d) > 0.40:
