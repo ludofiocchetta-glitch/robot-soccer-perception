@@ -158,15 +158,15 @@ def _is_valid_field_detection(rgb: np.ndarray, bbox: list[float], cname: str) ->
     x, y, w, h = bbox
     cy = y + 0.5 * h
 
-    # Exclude observer robot's own lower torso/shoulder at the bottom of the frame
+    # 1. Exclude observer robot's own lower torso/shoulder at the bottom of the frame
     if ("robot" in cname or "goalpost" in cname) and cy > 0.68 * img_h:
         return False
 
-    # Penalty marks are compact spots (~8-24 px), never elongated line segments
+    # 2. Penalty marks are compact spots (~8-24 px), never elongated line segments
     if "penalty" in cname and (w > 26.0 or h > 26.0):
         return False
 
-    # For vertical objects (Robot, Goalpost), their base/feet MUST stand on green turf
+    # 3. For vertical objects (Robot, Goalpost), their base/feet MUST stand on green turf
     if "robot" in cname or "goalpost" in cname:
         pad_x = max(6.0, 0.30 * w)
         x1 = max(0, int(round(x - pad_x)))
@@ -175,7 +175,7 @@ def _is_valid_field_detection(rgb: np.ndarray, bbox: list[float], cname: str) ->
         y2 = min(img_h, int(round(y + h + max(8.0, 0.25 * h))))
         return _green_turf_ratio(rgb[y1:y2, x1:x2]) >= 0.18
 
-    # In the lower ego-robot zone (cy > 0.72 * H), require green turf inside the box itself
+    # 4. In the lower ego-robot zone (cy > 0.72 * H), require green turf inside the box itself
     #    so reflections/letters on the gray chassis ("BOOSTER") are rejected
     if cy > 0.72 * img_h:
         ix1, iy1 = max(0, int(round(x))), max(0, int(round(y)))
@@ -183,7 +183,7 @@ def _is_valid_field_detection(rgb: np.ndarray, bbox: list[float], cname: str) ->
         if _green_turf_ratio(rgb[iy1:iy2, ix1:ix2]) < 0.20:
             return False
 
-    # For ground markings (Intersections, Ball, Penalty Marks), their neighborhood must sit on green turf
+    # 5. For ground markings (Intersections, Ball, Penalty Marks), their neighborhood must sit on green turf
     pad_x = max(8.0, 0.65 * w)
     pad_y = max(8.0, 0.65 * h)
     x1 = max(0, int(round(x - pad_x)))
@@ -207,15 +207,17 @@ def run_detector(
     img,
     cnn_cls: MyCNN,
     cnn_reg: MyCNNRegressor,
-    conf_thresh: float = 0.93,
-    inter_conf_thresh: float = 0.955,
+    conf_thresh: float = 0.92,
+    l_inter_conf_thresh: float = 0.89,
+    tx_inter_conf_thresh: float = 0.945,
     nms_iou: float = 0.25,
     agnostic_nms_iou: float = 0.30,
-    max_dets: int = 7,
-    max_intersections: int = 3,
+    max_dets: int = 8,
+    max_l_intersections: int = 2,
+    max_tx_intersections: int = 2,
 ) -> list[dict]:
-    """Run detect_on_image with spatial center-distance deduplication, robot-leg merging, and strict caps"""
-    base_thresh = min(conf_thresh, inter_conf_thresh)
+    """Hybrid post-processing: clean turf anchoring + separate quotas for L vs T/X intersections"""
+    base_thresh = min(conf_thresh, l_inter_conf_thresh, tx_inter_conf_thresh)
     dets = detect_on_image(img, cnn_cls, cnn_reg, conf_thresh=base_thresh, nms_iou=nms_iou)
     if not dets:
         return []
@@ -230,8 +232,11 @@ def run_detector(
         cname = str(d.get("class_name", "")).lower()
         score = float(d["score"])
 
-        if "intersection" in cname:
-            if score < inter_conf_thresh:
+        if "l-intersection" in cname:
+            if score < l_inter_conf_thresh:
+                continue
+        elif "intersection" in cname:
+            if score < tx_inter_conf_thresh:
                 continue
         else:
             if score < conf_thresh:
@@ -245,15 +250,21 @@ def run_detector(
     filtered.sort(key=lambda d: -float(d["score"]))
 
     kept: list[dict] = []
-    inter_count = 0
+    l_inter_count = 0
+    tx_inter_count = 0
+
     for d in filtered:
         box_d = np.asarray(d["bbox"], dtype=np.float32)
         cx_d = float(box_d[0] + 0.5 * box_d[2])
         cy_d = float(box_d[1] + 0.5 * box_d[3])
-        area_d = float(box_d[2] * box_d[3])
         cname_d = str(d.get("class_name", "")).lower()
 
-        if "intersection" in cname_d and inter_count >= max_intersections:
+        is_l_inter = "l-intersection" in cname_d
+        is_tx_inter = ("intersection" in cname_d) and not is_l_inter
+
+        if is_l_inter and l_inter_count >= max_l_intersections:
+            continue
+        if is_tx_inter and tx_inter_count >= max_tx_intersections:
             continue
 
         suppress = False
@@ -261,7 +272,6 @@ def run_detector(
             box_k = np.asarray(k["bbox"], dtype=np.float32)
             cx_k = float(box_k[0] + 0.5 * box_k[2])
             cy_k = float(box_k[1] + 0.5 * box_k[3])
-            area_k = float(box_k[2] * box_k[3])
             cname_k = str(k.get("class_name", "")).lower()
 
             iou = float(compute_iou(box_d[None, :], box_k[None, :])[0])
@@ -269,13 +279,13 @@ def run_detector(
                 suppress = True
                 break
 
-            # Collapse adjacent/duplicate intersection boxes along the same line or corner (< 34 px apart)
+            # Collapse adjacent/duplicate intersection boxes along the same corner or line (< 32 px apart)
             if "intersection" in cname_d and "intersection" in cname_k:
-                if np.hypot(cx_d - cx_k, cy_d - cy_k) < 34.0:
+                if np.hypot(cx_d - cx_k, cy_d - cy_k) < 32.0:
                     suppress = True
                     break
 
-            # Suppress spurious intersections clinging to a Robot's legs/body (expanded horizontally by 35%)
+            # Suppress spurious intersections clinging to a Robot's legs/body
             if "intersection" in cname_d and "robot" in cname_k:
                 exp_robot = np.array([
                     box_k[0] - 0.35 * box_k[2],
@@ -287,7 +297,7 @@ def run_detector(
                     suppress = True
                     break
 
-            # Merge split Robot leg boxes that belong to the same player
+            # Merge split Robot leg boxes belonging to the same player
             if "robot" in cname_d and "robot" in cname_k:
                 y_ov = min(box_d[1] + box_d[3], box_k[1] + box_k[3]) - max(box_d[1], box_k[1])
                 same_player = (y_ov > 0.35 * min(box_d[3], box_k[3])) and (
@@ -303,8 +313,10 @@ def run_detector(
 
         if not suppress:
             kept.append(d)
-            if "intersection" in cname_d:
-                inter_count += 1
+            if is_l_inter:
+                l_inter_count += 1
+            elif is_tx_inter:
+                tx_inter_count += 1
             if len(kept) >= max_dets:
                 break
     return kept
@@ -628,8 +640,9 @@ def evaluate_models(
     test_records: list[dict],
     cls_test: tuple,
     reg_test: tuple,
-    conf_thresh: float = 0.90,
-    inter_conf_thresh: float = 0.88,
+    conf_thresh: float = 0.92,
+    l_inter_conf_thresh: float = 0.89,
+    tx_inter_conf_thresh: float = 0.945,
     iou_thresh: float = 0.50
 ) -> tuple[dict, dict[int, list[dict]]]:
     """evaluate patch-level classification/regression and full-image detection metrics"""
@@ -868,8 +881,9 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cls_epochs", type=int, default=10)
     parser.add_argument("--reg_epochs", type=int, default=10)
-    parser.add_argument("--conf_thresh", type=float, default=0.90)
-    parser.add_argument("--inter_conf_thresh", type=float, default=0.88)
+    parser.add_argument("--conf_thresh", type=float, default=0.92)
+    parser.add_argument("--l_inter_conf_thresh", type=float, default=0.89)
+    parser.add_argument("--tx_inter_conf_thresh", type=float, default=0.945)
     args = parser.parse_args()
 
     results_dir = Path("results")
@@ -892,7 +906,9 @@ def main():
     print("\n--- evaluation ZERO-SHOT on Test Set T2 ---")
     zs_metrics, zs_test_dets = evaluate_models(
         cnn_cls, cnn_reg, test_records, cls_test, reg_test,
-        conf_thresh=args.conf_thresh, inter_conf_thresh=args.inter_conf_thresh
+        conf_thresh=args.conf_thresh,
+        l_inter_conf_thresh=args.l_inter_conf_thresh,
+        tx_inter_conf_thresh=args.tx_inter_conf_thresh,
     )
     for k, v in zs_metrics.items():
         print(f"  {k:16s}: {v:.4f}")
@@ -912,7 +928,9 @@ def main():
     print("\n--- evaluation POST FINE-TUNING on Test Set T2 ---")
     ft_metrics, ft_test_dets = evaluate_models(
         cnn_cls, cnn_reg, test_records, cls_test, reg_test,
-        conf_thresh=args.conf_thresh, inter_conf_thresh=args.inter_conf_thresh
+        conf_thresh=args.conf_thresh,
+        l_inter_conf_thresh=args.l_inter_conf_thresh,
+        tx_inter_conf_thresh=args.tx_inter_conf_thresh,
     )
     for k, v in ft_metrics.items():
         print(f"  {k:16s}: {v:.4f}")
@@ -932,7 +950,9 @@ def main():
     for th in (0.85, 0.90, 0.92, 0.95, 0.97):
         m_th, _ = evaluate_models(
             cnn_cls, cnn_reg, test_records, cls_test, reg_test,
-            conf_thresh=th, inter_conf_thresh=min(th, args.inter_conf_thresh)
+            conf_thresh=th,
+            l_inter_conf_thresh=min(th, args.l_inter_conf_thresh),
+            tx_inter_conf_thresh=min(th + 0.025, 0.96),
         )
         print(
             f"{th:<12.2f} | {m_th['precision']:10.4f} | {m_th['recall']:10.4f} | "
