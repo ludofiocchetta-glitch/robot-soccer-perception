@@ -872,7 +872,7 @@ def main():
     print("\n=== Confidence Threshold Sweep (Fine-Tuned on T2 test set) ===")
     print(f"{'ConfThresh':<12} | {'Precision':>10} | {'Recall':>10} | {'F1':>10} | {'mIoU':>10} | {'mAP@0.5':>10}")
     print("-" * 74)
-    for th in (0.85, 0.90, 0.92, 0.95):
+    for th in (0.85, 0.90, 0.92, 0.95, 0.97):
         m_th, _ = evaluate_models(
             cnn_cls, cnn_reg, test_records, cls_test, reg_test,
             conf_thresh=th, inter_conf_thresh=max(th, args.inter_conf_thresh)
