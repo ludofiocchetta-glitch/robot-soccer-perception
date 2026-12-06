@@ -65,6 +65,19 @@ def extract_split_data(split_obj):
     raise ValueError(f"structure not recognize: {type(split_obj)}")
 
 
+def ensure_onehot(cls_arr: np.ndarray) -> np.ndarray:
+    """Convert 1D class IDs (N,) to 2D one-hot matrix (N, 7) if needed."""
+    arr = np.asarray(cls_arr)
+    if arr.ndim == 2 and arr.shape[1] == 1:
+        arr = arr[:, 0]
+    if arr.ndim == 1:
+        try:
+            return np.asarray(one_hot_classes(arr), dtype=np.float32)
+        except TypeError:
+            return np.asarray(one_hot_classes(arr, 7), dtype=np.float32)
+    return arr.astype(np.float32)
+
+
 def augment_horizontal_flip_cls(x_patches: np.ndarray, y_labels: np.ndarray):
     """double classification patches via horizontal flip, swapping L/T/X symmetrically (labels stay invariant)"""
     x_flip = x_patches[:, :, ::-1, :].copy()
@@ -151,8 +164,9 @@ def finetune_regressor(
     batch_size: int = 64
 ) -> tuple[MyCNNRegressor, list[float]]:
     """in-place fine-tuning of MyCNNRegressor preserving HSLVision pre-trained weights"""
+    x_cls_oh = ensure_onehot(x_cls)
     x_p, x_c, y_o, c_b, g_b = augment_horizontal_flip_reg(
-        x_patches, x_cls, y_offsets, crop_boxes, gt_boxes
+        x_patches, x_cls_oh, y_offsets, crop_boxes, gt_boxes
     )
 
     if hasattr(cnn_reg, "_preprocess"):
@@ -275,7 +289,8 @@ def evaluate_models(
 
     # patch-level regression mIoU
     x_reg_p, x_reg_c, _, crop_test, gt_test = reg_test
-    pred_offsets = cnn_reg.predict(x_reg_p, x_reg_c)
+    x_reg_c_oh = ensure_onehot(x_reg_c)
+    pred_offsets = cnn_reg.predict(x_reg_p, x_reg_c_oh)
     decoded_test = decode_boxes(pred_offsets, crop_test)
     patch_reg_miou = float(np.mean(compute_iou(decoded_test, gt_test)))
 
