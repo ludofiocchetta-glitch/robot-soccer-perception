@@ -687,7 +687,8 @@ def evaluate_models(
         dets = run_detector(
             img, cnn_cls, cnn_reg,
             conf_thresh=conf_thresh,
-            inter_conf_thresh=l_inter_conf_thresh,
+            l_inter_conf_thresh=l_inter_conf_thresh,
+            tx_inter_conf_thresh=tx_inter_conf_thresh,
             nms_iou=0.25
         )
         dets_by_task[tid] = dets
