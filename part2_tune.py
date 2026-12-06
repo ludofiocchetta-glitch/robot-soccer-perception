@@ -158,12 +158,15 @@ def _is_valid_field_detection(rgb: np.ndarray, bbox: list[float], cname: str) ->
     x, y, w, h = bbox
     cy = y + 0.5 * h
 
-    # 1. Exclude observer robot's own lower torso/shoulder at the bottom of the frame
+    # Exclude observer robot's own lower torso/shoulder at the bottom of the frame
     if ("robot" in cname or "goalpost" in cname) and cy > 0.68 * img_h:
         return False
 
-    # 2. For vertical objects (Robot, Goalpost), their base/feet MUST stand on green turf
-    #    This removes false detections floating on the white advertising fence or spectator stands
+    # Penalty marks are compact spots (~8-24 px), never elongated line segments
+    if "penalty" in cname and (w > 26.0 or h > 26.0):
+        return False
+
+    # For vertical objects (Robot, Goalpost), their base/feet MUST stand on green turf
     if "robot" in cname or "goalpost" in cname:
         pad_x = max(6.0, 0.30 * w)
         x1 = max(0, int(round(x - pad_x)))
@@ -172,7 +175,15 @@ def _is_valid_field_detection(rgb: np.ndarray, bbox: list[float], cname: str) ->
         y2 = min(img_h, int(round(y + h + max(8.0, 0.25 * h))))
         return _green_turf_ratio(rgb[y1:y2, x1:x2]) >= 0.18
 
-    # 3. For ground markings (Intersections, Ball, Penalty Marks), their neighborhood must sit on green turf
+    # In the lower ego-robot zone (cy > 0.72 * H), require green turf inside the box itself
+    #    so reflections/letters on the gray chassis ("BOOSTER") are rejected
+    if cy > 0.72 * img_h:
+        ix1, iy1 = max(0, int(round(x))), max(0, int(round(y)))
+        ix2, iy2 = min(img_w, int(round(x + w))), min(img_h, int(round(y + h)))
+        if _green_turf_ratio(rgb[iy1:iy2, ix1:ix2]) < 0.20:
+            return False
+
+    # For ground markings (Intersections, Ball, Penalty Marks), their neighborhood must sit on green turf
     pad_x = max(8.0, 0.65 * w)
     pad_y = max(8.0, 0.65 * h)
     x1 = max(0, int(round(x - pad_x)))
@@ -180,7 +191,6 @@ def _is_valid_field_detection(rgb: np.ndarray, bbox: list[float], cname: str) ->
     x2 = min(img_w, int(round(x + w + pad_x)))
     y2 = min(img_h, int(round(y + h + pad_y)))
     return _green_turf_ratio(rgb[y1:y2, x1:x2]) >= 0.22
-
 
 def _containment_ratio(inner_box: np.ndarray, outer_box: np.ndarray) -> float:
     """Fraction of inner_box area covered by outer_box"""
@@ -197,13 +207,14 @@ def run_detector(
     img,
     cnn_cls: MyCNN,
     cnn_reg: MyCNNRegressor,
-    conf_thresh: float = 0.90,
-    inter_conf_thresh: float = 0.88,
+    conf_thresh: float = 0.93,
+    inter_conf_thresh: float = 0.955,
     nms_iou: float = 0.25,
-    agnostic_nms_iou: float = 0.35,
-    max_dets: int = 12,
+    agnostic_nms_iou: float = 0.30,
+    max_dets: int = 7,
+    max_intersections: int = 3,
 ) -> list[dict]:
-    """Run detect_on_image with turf-anchoring filter, class-agnostic NMS, and fragment merging"""
+    """Run detect_on_image with spatial center-distance deduplication, robot-leg merging, and strict caps"""
     base_thresh = min(conf_thresh, inter_conf_thresh)
     dets = detect_on_image(img, cnn_cls, cnn_reg, conf_thresh=base_thresh, nms_iou=nms_iou)
     if not dets:
@@ -231,49 +242,72 @@ def run_detector(
 
         filtered.append(d)
 
-    # Sort larger Robot boxes slightly ahead of tiny leg fragments when scores are both very high (>0.92),
-    # otherwise sort strictly by confidence score
     filtered.sort(key=lambda d: -float(d["score"]))
 
     kept: list[dict] = []
+    inter_count = 0
     for d in filtered:
         box_d = np.asarray(d["bbox"], dtype=np.float32)
+        cx_d = float(box_d[0] + 0.5 * box_d[2])
+        cy_d = float(box_d[1] + 0.5 * box_d[3])
         area_d = float(box_d[2] * box_d[3])
         cname_d = str(d.get("class_name", "")).lower()
-        suppress = False
 
+        if "intersection" in cname_d and inter_count >= max_intersections:
+            continue
+
+        suppress = False
         for idx_k, k in enumerate(kept):
             box_k = np.asarray(k["bbox"], dtype=np.float32)
+            cx_k = float(box_k[0] + 0.5 * box_k[2])
+            cy_k = float(box_k[1] + 0.5 * box_k[3])
             area_k = float(box_k[2] * box_k[3])
             cname_k = str(k.get("class_name", "")).lower()
-            iou = float(compute_iou(box_d[None, :], box_k[None, :])[0])
 
+            iou = float(compute_iou(box_d[None, :], box_k[None, :])[0])
             if iou > agnostic_nms_iou:
                 suppress = True
                 break
 
-            # Suppress spurious intersection boxes sitting inside a Robot bounding box
-            if "intersection" in cname_d and "robot" in cname_k:
-                if _containment_ratio(box_d, box_k) > 0.50:
+            # Collapse adjacent/duplicate intersection boxes along the same line or corner (< 34 px apart)
+            if "intersection" in cname_d and "intersection" in cname_k:
+                if np.hypot(cx_d - cx_k, cy_d - cy_k) < 34.0:
                     suppress = True
                     break
 
-            # Merge fragmented Robot leg/torso boxes: keep the larger full-body box over a sub-part
-            if "robot" in cname_d and "robot" in cname_k:
-                if area_d < area_k and _containment_ratio(box_d, box_k) > 0.45:
+            # Suppress spurious intersections clinging to a Robot's legs/body (expanded horizontally by 35%)
+            if "intersection" in cname_d and "robot" in cname_k:
+                exp_robot = np.array([
+                    box_k[0] - 0.35 * box_k[2],
+                    box_k[1] - 0.10 * box_k[3],
+                    box_k[2] * 1.70,
+                    box_k[3] * 1.20,
+                ], dtype=np.float32)
+                if _containment_ratio(box_d, exp_robot) > 0.35:
                     suppress = True
                     break
-                if area_k < area_d and _containment_ratio(box_k, box_d) > 0.45:
+
+            # Merge split Robot leg boxes that belong to the same player
+            if "robot" in cname_d and "robot" in cname_k:
+                y_ov = min(box_d[1] + box_d[3], box_k[1] + box_k[3]) - max(box_d[1], box_k[1])
+                same_player = (y_ov > 0.35 * min(box_d[3], box_k[3])) and (
+                    abs(cx_d - cx_k) < 0.75 * max(box_d[2], box_k[2])
+                )
+                if same_player or _containment_ratio(box_d, box_k) > 0.40:
+                    suppress = True
+                    break
+                if _containment_ratio(box_k, box_d) > 0.40:
                     kept[idx_k] = d
                     suppress = True
                     break
 
         if not suppress:
             kept.append(d)
+            if "intersection" in cname_d:
+                inter_count += 1
             if len(kept) >= max_dets:
                 break
     return kept
-
 
 def mine_hard_negatives(
     train_records: list[dict],
