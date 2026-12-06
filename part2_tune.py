@@ -66,15 +66,16 @@ def extract_split_data(split_obj):
 
 
 def ensure_onehot(cls_arr: np.ndarray) -> np.ndarray:
-    """Convert 1D class IDs (N,) to 2D one-hot matrix (N, 7) if needed."""
+    """Convert 1-indexed class IDs (1..7) to 2D one-hot matrix (N, 7)."""
     arr = np.asarray(cls_arr)
     if arr.ndim == 2 and arr.shape[1] == 1:
         arr = arr[:, 0]
     if arr.ndim == 1:
+        idx = (arr.astype(np.int64) - 1) if arr.min() >= 1 else arr.astype(np.int64)
         try:
-            return np.asarray(one_hot_classes(arr), dtype=np.float32)
+            return np.asarray(one_hot_classes(idx), dtype=np.float32)
         except TypeError:
-            return np.asarray(one_hot_classes(arr, 7), dtype=np.float32)
+            return np.asarray(one_hot_classes(idx, 7), dtype=np.float32)
     return arr.astype(np.float32)
 
 
