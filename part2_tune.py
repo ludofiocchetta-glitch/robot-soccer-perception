@@ -26,11 +26,11 @@ VERIFIED_TASK_IDS = [
 ]
 
 # Detect whether decode_boxes uses center-based (cx, cy) or top-left (x, y) parameterization
-_PROBE_DEC = decode_boxes(
+PROBE_DEC = decode_boxes(
     np.array([[0.0, 0.0, np.log(0.5), 0.0]], dtype=np.float32),
-    np.array([[0.0, 0.0, 100.0, 100.0]], dtype=np.float32),
+    np.array([[0.0, 0.0, 100.0, 100.0]], dtype=np.float32)
 )
-USE_CENTER_PARAM = bool(_PROBE_DEC[0, 0] > 1.0)
+USE_CENTER_PARAM = bool(PROBE_DEC[0, 0] > 1.0)
 
 
 def _get_class_name(cid: int) -> str:
@@ -83,7 +83,7 @@ def extract_split_data(split_obj):
                 split_obj["cls_reg"],
                 split_obj["y_reg"],
                 split_obj["crop_boxes"],
-                split_obj["gt_boxes"],
+                split_obj["gt_boxes"]
             )
         return records, cls_data, reg_data
     elif isinstance(split_obj, (tuple, list)) and len(split_obj) == 3:
@@ -158,15 +158,15 @@ def _is_valid_field_detection(rgb: np.ndarray, bbox: list[float], cname: str) ->
     x, y, w, h = bbox
     cy = y + 0.5 * h
 
-    # 1. Exclude observer robot's own lower torso/shoulder at the bottom of the frame
+    # Exclude observer robot's own lower torso/shoulder at the bottom of the frame
     if ("robot" in cname or "goalpost" in cname) and cy > 0.68 * img_h:
         return False
 
-    # 2. Penalty marks are compact spots (~8-24 px), never elongated line segments
+    # Penalty marks are compact spots (~8-24 px), never elongated line segments
     if "penalty" in cname and (w > 26.0 or h > 26.0):
         return False
 
-    # 3. For vertical objects (Robot, Goalpost), their base/feet MUST stand on green turf
+    # For vertical objects (Robot, Goalpost), their base/feet must stand on green turf
     if "robot" in cname or "goalpost" in cname:
         pad_x = max(6.0, 0.30 * w)
         x1 = max(0, int(round(x - pad_x)))
@@ -175,7 +175,7 @@ def _is_valid_field_detection(rgb: np.ndarray, bbox: list[float], cname: str) ->
         y2 = min(img_h, int(round(y + h + max(8.0, 0.25 * h))))
         return _green_turf_ratio(rgb[y1:y2, x1:x2]) >= 0.18
 
-    # 4. In the lower ego-robot zone (cy > 0.72 * H), require green turf inside the box itself
+    # In the lower ego-robot zone (cy > 0.72 * H), require green turf inside the box itself
     #    so reflections/letters on the gray chassis ("BOOSTER") are rejected
     if cy > 0.72 * img_h:
         ix1, iy1 = max(0, int(round(x))), max(0, int(round(y)))
@@ -183,7 +183,7 @@ def _is_valid_field_detection(rgb: np.ndarray, bbox: list[float], cname: str) ->
         if _green_turf_ratio(rgb[iy1:iy2, ix1:ix2]) < 0.20:
             return False
 
-    # 5. For ground markings (Intersections, Ball, Penalty Marks), their neighborhood must sit on green turf
+    # For ground markings (Intersections, Ball, Penalty Marks), their neighborhood must sit on green turf
     pad_x = max(8.0, 0.65 * w)
     pad_y = max(8.0, 0.65 * h)
     x1 = max(0, int(round(x - pad_x)))
@@ -214,7 +214,7 @@ def run_detector(
     agnostic_nms_iou: float = 0.30,
     max_dets: int = 8,
     max_l_intersections: int = 2,
-    max_tx_intersections: int = 2,
+    max_tx_intersections: int = 2
 ) -> list[dict]:
     """Hybrid post-processing: clean turf anchoring + separate quotas for L vs T/X intersections"""
     base_thresh = min(conf_thresh, l_inter_conf_thresh, tx_inter_conf_thresh)
@@ -291,7 +291,7 @@ def run_detector(
                     box_k[0] - 0.35 * box_k[2],
                     box_k[1] - 0.10 * box_k[3],
                     box_k[2] * 1.70,
-                    box_k[3] * 1.20,
+                    box_k[3] * 1.20
                 ], dtype=np.float32)
                 if _containment_ratio(box_d, exp_robot) > 0.35:
                     suppress = True
@@ -333,7 +333,7 @@ def mine_hard_negatives(
     target_dtype,
     scale_01: bool,
     conf_thresh: float = 0.65,
-    max_negatives: int = 120,
+    max_negatives: int = 120
 ) -> tuple[np.ndarray, np.ndarray]:
     """Extract false-positive patches from T2 train images, prioritizing white fences, stands, and ego-robot"""
     patch_h, patch_w = patch_hw
@@ -375,7 +375,7 @@ def mine_hard_negatives(
                 arr = arr / 255.0
 
             # Boost priority for false positives off the turf (white advertising fence, stands, ego-robot)
-            # Do NOT over-penalize intersections so true intersections keep high confidence
+            # Do not over-penalize intersections so true intersections keep high confidence
             priority = float(d["score"])
             cname = str(d.get("class_name", "")).lower()
             if not _is_valid_field_detection(rgb, d["bbox"], cname):
@@ -447,7 +447,7 @@ def _train_cls_epochs(
     lr: float,
     batch_size: int,
     bg_weight: float = 1.12,
-    stage_name: str = "Stage 1",
+    stage_name: str = "Stage 1"
 ) -> list[float]:
     x_aug, y_aug = augment_cls_patches(x_data, y_data)
     x_tensor = cnn_cls._preprocess(x_aug, fit=False)
@@ -491,7 +491,7 @@ def finetune_classifier_with_hnm(
     y_train: np.ndarray,
     epochs: int = 10,
     lr: float = 5e-5,
-    batch_size: int = 64,
+    batch_size: int = 64
 ) -> tuple[MyCNN, list[float]]:
     """Balanced 2-stage fine-tuning with isotropic field augmentation and non-turf Hard Negative Mining"""
     e1 = max(2, (epochs + 1) // 2)
@@ -512,7 +512,7 @@ def finetune_classifier_with_hnm(
         target_dtype=x_train.dtype,
         scale_01=scale_01,
         conf_thresh=0.65,
-        max_negatives=max_hn,
+        max_negatives=max_hn
     )
     print(f"  [HNM] Mined {len(x_hn)} hard-negative background patches (cap={max_hn}).")
 
@@ -623,7 +623,7 @@ def save_regressor_weights(cnn_reg: MyCNNRegressor, path: str | Path) -> None:
             "state_dict": cnn_reg.net.state_dict(),
             "mean": getattr(cnn_reg, "mean", None),
             "std": getattr(cnn_reg, "std", None),
-            "lr": getattr(cnn_reg, "lr", 1e-4),
+            "lr": getattr(cnn_reg, "lr", 1e-4)
         }
         torch.save(payload, path)
 
