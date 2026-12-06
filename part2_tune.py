@@ -25,6 +25,13 @@ VERIFIED_TASK_IDS = [
     3474, 3475, 3476, 3477, 3478
 ]
 
+# Detect whether decode_boxes uses center-based (cx, cy) or top-left (x, y) parameterization
+PROBE_DEC = decode_boxes(
+    np.array([[0.0, 0.0, np.log(0.5), 0.0]], dtype=np.float32),
+    np.array([[0.0, 0.0, 100.0, 100.0]], dtype=np.float32),
+)
+USE_CENTER_PARAM = bool(PROBE_DEC[0, 0] > 1.0)
+
 
 def load_verified_records(json_path: str, batch_dir: str, verified_ids: list[int]) -> list[dict]:
     """Parse LabelStudio export and keep only the manually verified task IDs"""
@@ -65,12 +72,59 @@ def extract_split_data(split_obj):
     raise ValueError(f"structure not recognize: {type(split_obj)}")
 
 
+def extract_gt_boxes_labels(rec: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Safely extract (N, 4) boxes and (N,) class_ids from a parsed LabelStudio record"""
+    if "boxes" in rec and "labels" in rec:
+        boxes = np.asarray(rec["boxes"], dtype=np.float32).reshape(-1, 4)
+        labels = np.asarray(rec["labels"], dtype=np.int64).reshape(-1)
+        return boxes, labels
+    if "gt_boxes" in rec and "gt_labels" in rec:
+        boxes = np.asarray(rec["gt_boxes"], dtype=np.float32).reshape(-1, 4)
+        labels = np.asarray(rec["gt_labels"], dtype=np.int64).reshape(-1)
+        return boxes, labels
+
+    name_to_id = {str(v).strip().lower(): int(k) for k, v in CLASS_NAMES.items()}
+    for key in ("annotations", "objects", "targets"):
+        if key in rec:
+            anns = rec[key]
+            if not anns:
+                return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64)
+            boxes, labels = [], []
+            for a in anns:
+                b = a.get("bbox") if "bbox" in a else a.get("box")
+                c = a.get("class_id") if "class_id" in a else a.get("label")
+                if b is None or c is None:
+                    continue
+                if isinstance(c, str) and not c.strip().isdigit():
+                    cid = name_to_id[c.strip().lower()]
+                else:
+                    cid = int(c)
+                boxes.append(b)
+                labels.append(cid)
+            if not boxes:
+                return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64)
+            return np.asarray(boxes, dtype=np.float32).reshape(-1, 4), np.asarray(labels, dtype=np.int64)
+
+    raise KeyError(f"ground-truth keys not found in the record. keys accessible: {list(rec.keys())}")
+
+
+def get_record_image(rec: dict):
+    """Safely retrieve image from a parsed LabelStudio record"""
+    if "image" in rec and rec["image"] is not None:
+        return rec["image"]
+    if "image_path" in rec:
+        return Image.open(rec["image_path"]).convert("RGB")
+    raise KeyError(f"image not found in the record. keys accessible: {list(rec.keys())}")
+
+
 def ensure_onehot(cls_arr: np.ndarray) -> np.ndarray:
-    """Convert 1-indexed class IDs (1..7) to 2D one-hot matrix (N, 7)."""
+    """Convert 1-indexed class IDs (1..7) to 2D one-hot matrix (N, 7)"""
     arr = np.asarray(cls_arr)
     if arr.ndim == 2 and arr.shape[1] == 1:
         arr = arr[:, 0]
     if arr.ndim == 1:
+        if len(arr) == 0:
+            return np.zeros((0, 7), dtype=np.float32)
         idx = (arr.astype(np.int64) - 1) if arr.min() >= 1 else arr.astype(np.int64)
         try:
             return np.asarray(one_hot_classes(idx), dtype=np.float32)
@@ -92,13 +146,21 @@ def augment_horizontal_flip_reg(
     crop_boxes: np.ndarray,
     gt_boxes: np.ndarray
 ):
-    """double regression patches via horizontal flip"""
+    """double regression patches via horizontal flip with geometrically consistent boxes and offsets"""
     x_flip = x_patches[:, :, ::-1, :].copy()
-    y_flip = y_offsets.copy()
-    y_flip[:, 0] = -y_flip[:, 0]  # dx flips sign horizontally
 
+    # Mirror crop and gt boxes horizontally around x = 0: x_new = -(x + w)
     crop_flip = crop_boxes.copy()
     gt_flip = gt_boxes.copy()
+    crop_flip[:, 0] = -(crop_boxes[:, 0] + crop_boxes[:, 2])
+    gt_flip[:, 0] = -(gt_boxes[:, 0] + gt_boxes[:, 2])
+
+    y_flip = y_offsets.copy()
+    if USE_CENTER_PARAM:
+        y_flip[:, 0] = -y_flip[:, 0]
+    else:
+        y_flip[:, 0] = (gt_flip[:, 0] - crop_flip[:, 0]) / np.maximum(crop_flip[:, 2], 1e-6)
+
     return (
         np.concatenate([x_patches, x_flip], axis=0),
         np.concatenate([x_cls, x_cls], axis=0),
@@ -203,11 +265,17 @@ def finetune_regressor(
             pred = cnn_reg.net(bx, bc)
             l1 = smooth_l1(pred, by)
 
-            # differentiable IoU loss on decoded boxes
-            px = bcrop[:, 0] + pred[:, 0] * bcrop[:, 2]
-            py = bcrop[:, 1] + pred[:, 1] * bcrop[:, 3]
+            # differentiable IoU loss matching decode_boxes parameterization
             pw = bcrop[:, 2] * torch.exp(torch.clamp(pred[:, 2], -4.0, 4.0))
             ph = bcrop[:, 3] * torch.exp(torch.clamp(pred[:, 3], -4.0, 4.0))
+            if USE_CENTER_PARAM:
+                pcx = (bcrop[:, 0] + 0.5 * bcrop[:, 2]) + pred[:, 0] * bcrop[:, 2]
+                pcy = (bcrop[:, 1] + 0.5 * bcrop[:, 3]) + pred[:, 1] * bcrop[:, 3]
+                px = pcx - 0.5 * pw
+                py = pcy - 0.5 * ph
+            else:
+                px = bcrop[:, 0] + pred[:, 0] * bcrop[:, 2]
+                py = bcrop[:, 1] + pred[:, 1] * bcrop[:, 3]
 
             ix1 = torch.maximum(px, bgt[:, 0])
             iy1 = torch.maximum(py, bgt[:, 1])
@@ -304,9 +372,8 @@ def evaluate_models(
 
     for rec in test_records:
         tid = int(rec["task_id"])
-        img = rec["image"]
-        gt_boxes = np.asarray(rec["boxes"], dtype=np.float32)
-        gt_labels = np.asarray(rec["labels"], dtype=np.int64)
+        img = get_record_image(rec)
+        gt_boxes, gt_labels = extract_gt_boxes_labels(rec)
 
         dets = detect_on_image(img, cnn_cls, cnn_reg, conf_thresh=conf_thresh, nms_iou=0.25)
         dets_by_task[tid] = dets
@@ -373,8 +440,13 @@ def evaluate_models(
     return metrics, dets_by_task
 
 
-def draw_boxes_pil(img: Image.Image, detections: list[dict], color: str = "lime") -> Image.Image:
-    vis = img.copy()
+def draw_boxes_pil(img, detections: list[dict], color: str = "lime") -> Image.Image:
+    if isinstance(img, (str, Path)):
+        vis = Image.open(img).convert("RGB")
+    elif isinstance(img, np.ndarray):
+        vis = Image.fromarray(img.astype(np.uint8)).convert("RGB")
+    else:
+        vis = img.copy()
     draw = ImageDraw.Draw(vis)
     for det in detections:
         x, y, w, h = det["bbox"]
@@ -469,7 +541,7 @@ def plot_before_after_grid(
 
     for row, rec in enumerate(test_records):
         tid = int(rec["task_id"])
-        img = rec["image"]
+        img = get_record_image(rec)
 
         vis_before = draw_boxes_pil(img, zs_dets.get(tid, []), color="red")
         vis_after = draw_boxes_pil(img, ft_dets.get(tid, []), color="lime")
@@ -569,8 +641,9 @@ def main():
     vis_ft_dir.mkdir(parents=True, exist_ok=True)
     for rec in verified_records:
         tid = rec["task_id"]
-        dets = detect_on_image(rec["image"], cnn_cls, cnn_reg, conf_thresh=args.conf_thresh, nms_iou=0.25)
-        save_visual_inspection(rec["image"], dets, vis_ft_dir / f"t2_vis_ft_{tid}.png")
+        img = get_record_image(rec)
+        dets = detect_on_image(img, cnn_cls, cnn_reg, conf_thresh=args.conf_thresh, nms_iou=0.25)
+        save_visual_inspection(img, dets, vis_ft_dir / f"t2_vis_ft_{tid}.png")
 
     print(f"\nimages post fine-tuning saved in '{vis_ft_dir}/'.")
     print("plots saved in 'results/':")
