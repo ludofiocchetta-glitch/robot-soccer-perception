@@ -114,8 +114,113 @@ def ensure_onehot(cls_arr: np.ndarray) -> np.ndarray:
     return arr.astype(np.float32)
 
 
+def _is_geometrically_plausible(det: dict) -> bool:
+    """Filter out degenerate tiny boxes and physically implausible aspect ratios"""
+    x, y, w, h = det["bbox"]
+    if w < 10.0 or h < 10.0:
+        return False
+    ar = w / max(h, 1e-6)
+    cname = str(det.get("class_name", "")).lower()
+    if "ball" in cname or "penalty" in cname:
+        return 0.40 <= ar <= 2.50
+    if "goalpost" in cname:
+        return ar <= 0.95
+    if "robot" in cname:
+        return ar <= 1.50
+    return 0.30 <= ar <= 3.30
+
+
+def run_detector(
+    img,
+    cnn_cls: MyCNN,
+    cnn_reg: MyCNNRegressor,
+    conf_thresh: float = 0.985,
+    nms_iou: float = 0.25,
+    agnostic_nms_iou: float = 0.35,
+    max_dets: int = 12
+) -> list[dict]:
+    """Run detect_on_image followed by geometric filtering, class-agnostic NMS, and top-K cap"""
+    dets = detect_on_image(img, cnn_cls, cnn_reg, conf_thresh=conf_thresh, nms_iou=nms_iou)
+    if not dets:
+        return []
+
+    dets = [d for d in dets if _is_geometrically_plausible(d)]
+    dets = sorted(dets, key=lambda d: -float(d["score"]))
+
+    kept: list[dict] = []
+    for d in dets:
+        box_d = np.asarray(d["bbox"], dtype=np.float32)[None, :]
+        if kept:
+            kept_boxes = np.asarray([k["bbox"] for k in kept], dtype=np.float32)
+            ious = compute_iou(np.repeat(box_d, len(kept_boxes), axis=0), kept_boxes)
+            if float(np.max(ious)) > agnostic_nms_iou:
+                continue
+        kept.append(d)
+        if len(kept) >= max_dets:
+            break
+    return kept
+
+
+def mine_hard_negatives(
+    train_records: list[dict],
+    cnn_cls: MyCNN,
+    cnn_reg: MyCNNRegressor,
+    patch_hw: tuple[int, int],
+    target_dtype,
+    scale_01: bool,
+    conf_thresh: float = 0.55,
+    max_negatives: int = 800
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract false-positive background patches from the 10 T2 train images"""
+    patch_h, patch_w = patch_hw
+    neg_patches = []
+    for rec in train_records:
+        img = get_record_image(rec)
+        if isinstance(img, np.ndarray):
+            pil_img = Image.fromarray(img.astype(np.uint8)).convert("RGB")
+        elif isinstance(img, (str, Path)):
+            pil_img = Image.open(img).convert("RGB")
+        else:
+            pil_img = img.convert("RGB")
+
+        img_w, img_h = pil_img.size
+        gt_boxes, _ = extract_gt_boxes_labels(rec)
+        dets = detect_on_image(pil_img, cnn_cls, cnn_reg, conf_thresh=conf_thresh, nms_iou=0.45)
+
+        for d in dets:
+            x, y, w, h = d["bbox"]
+            if w < 4 or h < 4:
+                continue
+            d_box = np.array([[x, y, w, h]], dtype=np.float32)
+            if len(gt_boxes) > 0:
+                ious = compute_iou(np.repeat(d_box, len(gt_boxes), axis=0), gt_boxes)
+                if float(np.max(ious)) >= 0.15:
+                    continue
+
+            x1 = max(0, int(round(x)))
+            y1 = max(0, int(round(y)))
+            x2 = min(img_w, int(round(x + w)))
+            y2 = min(img_h, int(round(y + h)))
+            if x2 - x1 < 4 or y2 - y1 < 4:
+                continue
+
+            crop = pil_img.crop((x1, y1, x2, y2)).resize((patch_w, patch_h), Image.BILINEAR)
+            arr = np.asarray(crop, dtype=np.float32)
+            if scale_01:
+                arr = arr / 255.0
+            neg_patches.append((float(d["score"]), arr.astype(target_dtype)))
+
+    if not neg_patches:
+        return np.zeros((0, patch_h, patch_w, 3), dtype=target_dtype), np.zeros((0,), dtype=np.int64)
+
+    neg_patches.sort(key=lambda item: -item[0])
+    selected = np.stack([p[1] for p in neg_patches[:max_negatives]], axis=0)
+    labels = np.full((len(selected),), int(BACKGROUND_CLASS_ID), dtype=np.int64)
+    return selected, labels
+
+
 def augment_horizontal_flip_cls(x_patches: np.ndarray, y_labels: np.ndarray):
-    """double classification patches via horizontal flip, swapping L/T/X symmetrically (labels stay invariant)"""
+    """double classification patches via horizontal flip"""
     x_flip = x_patches[:, :, ::-1, :].copy()
     return np.concatenate([x_patches, x_flip], axis=0), np.concatenate([y_labels, y_labels], axis=0)
 
@@ -130,7 +235,6 @@ def augment_horizontal_flip_reg(
     """double regression patches via horizontal flip with geometrically consistent boxes and offsets"""
     x_flip = x_patches[:, :, ::-1, :].copy()
 
-    # Mirror crop and gt boxes horizontally around x = 0: x_new = -(x + w)
     crop_flip = crop_boxes.copy()
     gt_flip = gt_boxes.copy()
     crop_flip[:, 0] = -(crop_boxes[:, 0] + crop_boxes[:, 2])
@@ -151,29 +255,26 @@ def augment_horizontal_flip_reg(
     )
 
 
-def finetune_classifier(
+def _train_cls_epochs(
     cnn_cls: MyCNN,
-    x_train: np.ndarray,
-    y_train: np.ndarray,
-    epochs: int = 8,
-    lr: float = 5e-5,
-    batch_size: int = 64
-) -> tuple[MyCNN, list[float]]:
-    """in-place fine-tuning of MyCNN preserving HSLVision pre-trained weights and probability calibration"""
-    x_aug, y_aug = augment_horizontal_flip_cls(x_train, y_train)
+    x_data: np.ndarray,
+    y_data: np.ndarray,
+    epochs: int,
+    lr: float,
+    batch_size: int,
+    bg_weight: float = 1.6,
+    stage_name: str = "Stage 1"
+) -> list[float]:
+    x_aug, y_aug = augment_horizontal_flip_cls(x_data, y_data)
     x_tensor = cnn_cls._preprocess(x_aug, fit=False)
 
     class_to_idx = {int(c): i for i, c in enumerate(cnn_cls.classes)}
     y_idx = torch.tensor([class_to_idx[int(c)] for c in y_aug], dtype=torch.long)
 
-    # Gentle class weights + label smoothing to prevent overconfident false positives on background tiles
-    counts = np.bincount(y_idx.numpy(), minlength=len(cnn_cls.classes)).astype(np.float32)
-    weights = np.where(counts > 0, np.sqrt(counts.sum() / (len(cnn_cls.classes) * np.maximum(counts, 1.0))), 1.0)
-    weights = np.clip(weights, 0.85, 1.35)
-    criterion = nn.CrossEntropyLoss(
-        weight=torch.tensor(weights, dtype=torch.float32, device=cnn_cls.device),
-        label_smoothing=0.05
-    )
+    weights = np.ones(len(cnn_cls.classes), dtype=np.float32)
+    if int(BACKGROUND_CLASS_ID) in class_to_idx:
+        weights[class_to_idx[int(BACKGROUND_CLASS_ID)]] = bg_weight
+    criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=cnn_cls.device))
 
     optimizer = torch.optim.Adam(cnn_cls.net.parameters(), lr=lr, weight_decay=5e-4)
     loader = DataLoader(TensorDataset(x_tensor, y_idx), batch_size=batch_size, shuffle=True)
@@ -192,11 +293,60 @@ def finetune_classifier(
             total_loss += loss.item() * len(bx)
         epoch_loss = total_loss / len(x_tensor)
         loss_history.append(epoch_loss)
-        if epoch % 2 == 0 or epoch == epochs:
-            print(f"  [CLS Fine-Tune] Epoch {epoch:02d}/{epochs} - Loss: {epoch_loss:.4f}")
+        print(f"  [CLS {stage_name}] Epoch {epoch:02d}/{epochs} - Loss: {epoch_loss:.4f}")
 
     cnn_cls.net.eval()
-    return cnn_cls, loss_history
+    return loss_history
+
+
+def finetune_classifier_with_hnm(
+    cnn_cls: MyCNN,
+    cnn_reg: MyCNNRegressor,
+    train_records: list[dict],
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    epochs: int = 12,
+    lr: float = 6e-5,
+    batch_size: int = 64,
+) -> tuple[MyCNN, list[float]]:
+    """Multi-round fine-tuning with Hard Negative Mining on the 10 T2 training images"""
+    e1 = max(2, epochs // 3)
+    e2 = max(2, epochs // 3)
+    e3 = max(2, epochs - e1 - e2)
+
+    all_losses = _train_cls_epochs(
+        cnn_cls, x_train, y_train, epochs=e1, lr=lr, batch_size=batch_size,
+        bg_weight=1.4, stage_name="Stage 1 (Initial)"
+    )
+
+    scale_01 = bool(np.issubdtype(x_train.dtype, np.floating) and float(x_train.max()) <= 1.0)
+    class_to_idx = {int(c): i for i, c in enumerate(cnn_cls.classes)}
+    x_curr, y_curr = x_train, y_train
+
+    for rnd, (ep, lr_rnd, bg_w) in enumerate(
+        [(e2, lr * 0.8, 1.7), (e3, lr * 0.6, 1.9)], start=1
+    ):
+        x_hn, y_hn = mine_hard_negatives(
+            train_records,
+            cnn_cls,
+            cnn_reg,
+            patch_hw=(x_train.shape[1], x_train.shape[2]),
+            target_dtype=x_train.dtype,
+            scale_01=scale_01,
+            conf_thresh=0.55,
+            max_negatives=600,
+        )
+        print(f"  [HNM Round {rnd}] Mined {len(x_hn)} hard-negative background patches from T2 train images.")
+        if len(x_hn) > 0 and int(BACKGROUND_CLASS_ID) in class_to_idx:
+            x_curr = np.concatenate([x_curr, x_hn], axis=0)
+            y_curr = np.concatenate([y_curr, y_hn], axis=0)
+
+        all_losses += _train_cls_epochs(
+            cnn_cls, x_curr, y_curr, epochs=ep, lr=lr_rnd, batch_size=batch_size,
+            bg_weight=bg_w, stage_name=f"Stage {rnd + 1} + HNM"
+        )
+
+    return cnn_cls, all_losses
 
 
 def finetune_regressor(
@@ -249,7 +399,6 @@ def finetune_regressor(
             pred = cnn_reg.net(bx, bc)
             l1 = smooth_l1(pred, by)
 
-            # differentiable IoU loss matching decode_boxes parameterization
             pw = bcrop[:, 2] * torch.exp(torch.clamp(pred[:, 2], -4.0, 4.0))
             ph = bcrop[:, 3] * torch.exp(torch.clamp(pred[:, 3], -4.0, 4.0))
             if USE_CENTER_PARAM:
@@ -314,11 +463,10 @@ def evaluate_models(
     test_records: list[dict],
     cls_test: tuple,
     reg_test: tuple,
-    conf_thresh: float = 0.95,
+    conf_thresh: float = 0.985,
     iou_thresh: float = 0.50
 ) -> tuple[dict, dict[int, list[dict]]]:
     """evaluate patch-level classification/regression and full-image detection metrics"""
-    # patch-level classification
     x_cls_test, y_cls_test = cls_test
     x_tensor = cnn_cls._preprocess(x_cls_test, fit=False)
     cnn_cls.net.eval()
@@ -340,14 +488,12 @@ def evaluate_models(
         f1_list.append(float(2 * tp / denom) if denom > 0 else 0.0)
     patch_macro_f1 = float(np.mean(f1_list))
 
-    # patch-level regression mIoU
     x_reg_p, x_reg_c, _, crop_test, gt_test = reg_test
     x_reg_c_oh = ensure_onehot(x_reg_c)
     pred_offsets = cnn_reg.predict(x_reg_p, x_reg_c_oh)
     decoded_test = decode_boxes(pred_offsets, crop_test)
     patch_reg_miou = float(np.mean(compute_iou(decoded_test, gt_test)))
 
-    # full-image object detection evaluation (mAP@0.5, Precision, Recall, matched mIoU)
     all_dets_by_cls = {cid: [] for cid in range(1, 8)}
     gt_count_by_cls = {cid: 0 for cid in range(1, 8)}
     matched_ious = []
@@ -359,7 +505,7 @@ def evaluate_models(
         img = get_record_image(rec)
         gt_boxes, gt_labels = extract_gt_boxes_labels(rec)
 
-        dets = detect_on_image(img, cnn_cls, cnn_reg, conf_thresh=conf_thresh, nms_iou=0.25)
+        dets = run_detector(img, cnn_cls, cnn_reg, conf_thresh=conf_thresh, nms_iou=0.25)
         dets_by_task[tid] = dets
 
         for cid in range(1, 8):
@@ -445,9 +591,9 @@ def plot_training_losses(cls_losses: list[float], reg_losses: list[float], out_p
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
 
     axes[0].plot(range(1, len(cls_losses) + 1), cls_losses, marker="o", color="#182fa0", linewidth=2)
-    axes[0].set_title("MyCNN Fine-Tuning Loss")
+    axes[0].set_title("MyCNN Fine-Tuning Loss (with Multi-Round HNM)")
     axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("Smoothed Cross-Entropy Loss")
+    axes[0].set_ylabel("Weighted Cross-Entropy Loss")
     axes[0].grid(True, linestyle="--", alpha=0.5)
 
     axes[1].plot(range(1, len(reg_losses) + 1), reg_losses, marker="s", color="#ff7f0e", linewidth=2)
@@ -473,7 +619,7 @@ def plot_metrics_comparison(zs_metrics: dict, ft_metrics: dict, out_path: Path) 
 
     fig, ax = plt.subplots(figsize=(9, 4.8))
     rects1 = ax.bar(x - width / 2, zs_vals, width, label="Zero-Shot (HSLVision -> T2)", color="#5891a4")
-    rects2 = ax.bar(x + width / 2, ft_vals, width, label="Fine-Tuned (T2)", color="#1c42a1")
+    rects2 = ax.bar(x + width / 2, ft_vals, width, label="Fine-Tuned (T2 + HNM)", color="#1c42a1")
 
     ax.set_ylabel("Score")
     ax.set_title("Zero-Shot vs Fine-Tuned")
@@ -517,7 +663,7 @@ def plot_before_after_grid(
     ft_dets: dict[int, list[dict]],
     out_path: Path
 ) -> None:
-    """plot side-by-side Zero-Shot vs Fine-Tuned predictions on the unseen test images"""
+    """plot side-by-side Zero-Shot vs Fine-Tuned predictions on the 5 unseen test images"""
     n = len(test_records)
     fig, axes = plt.subplots(n, 2, figsize=(11, 3.6 * n))
     if n == 1:
@@ -549,16 +695,16 @@ def main():
     parser.add_argument("--batch_dir", type=str, default="t2_batch")
     parser.add_argument("--train_ratio", type=float, default=0.70)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--cls_epochs", type=int, default=8)
+    parser.add_argument("--cls_epochs", type=int, default=12)
     parser.add_argument("--reg_epochs", type=int, default=10)
-    parser.add_argument("--conf_thresh", type=float, default=0.95)
+    parser.add_argument("--conf_thresh", type=float, default=0.985)
     args = parser.parse_args()
 
     results_dir = Path("results")
     results_dir.mkdir(exist_ok=True)
 
     verified_records = load_verified_records(args.json_path, args.batch_dir, VERIFIED_TASK_IDS)
-    print(f"loaded {len(verified_records)} verified task on T2: {[r['task_id'] for r in verified_records]}")
+    print(f"Caricati {len(verified_records)} task verificati su T2: {[r['task_id'] for r in verified_records]}")
 
     splits = build_t2_datasets(verified_records, train_ratio=args.train_ratio, seed=args.seed)
     train_records, cls_train, reg_train = extract_split_data(splits["train"])
@@ -578,9 +724,11 @@ def main():
     for k, v in zs_metrics.items():
         print(f"  {k:16s}: {v:.4f}")
 
-    # Fine-Tuning on T2 train split
+    # Fine-Tuning on T2 train split (with 2-round Hard Negative Mining)
     print("\n--- start FINE-TUNING on T2 train set ---")
-    cnn_cls, cls_losses = finetune_classifier(cnn_cls, cls_train[0], cls_train[1], epochs=args.cls_epochs, lr=5e-5)
+    cnn_cls, cls_losses = finetune_classifier_with_hnm(
+        cnn_cls, cnn_reg, train_records, cls_train[0], cls_train[1], epochs=args.cls_epochs, lr=6e-5
+    )
     cnn_reg, reg_losses = finetune_regressor(cnn_reg, *reg_train, epochs=args.reg_epochs, lr=1e-4)
 
     cnn_cls.save("results/part2_cnn_cls_ft.pth")
@@ -607,10 +755,10 @@ def main():
     print("\n=== Confidence Threshold Sweep (Fine-Tuned on T2 test set) ===")
     print(f"{'ConfThresh':<12} | {'Precision':>10} | {'Recall':>10} | {'F1':>10} | {'mIoU':>10} | {'mAP@0.5':>10}")
     print("-" * 74)
-    for th in (0.90, 0.95, 0.97, 0.98):
+    for th in (0.95, 0.97, 0.985, 0.99):
         m_th, _ = evaluate_models(cnn_cls, cnn_reg, test_records, cls_test, reg_test, conf_thresh=th)
         print(
-            f"{th:<12.2f} | {m_th['precision']:10.4f} | {m_th['recall']:10.4f} | "
+            f"{th:<12.3f} | {m_th['precision']:10.4f} | {m_th['recall']:10.4f} | "
             f"{m_th['f1']:10.4f} | {m_th['miou']:10.4f} | {m_th['mAP_50']:10.4f}"
         )
 
@@ -631,16 +779,19 @@ def main():
     plot_metrics_comparison(zs_metrics, ft_metrics, results_dir / "t2_metrics_comparison.png")
     plot_before_after_grid(test_records, zs_test_dets, ft_test_dets, results_dir / "t2_before_after_test.png")
 
-    # save visual inspection images post fine-tuning for all 15 verified images
+    # save visual inspection images post fine-tuning ONLY for the 5 unseen test images
     vis_ft_dir = results_dir / "t2_visual_inspection_ft"
+    if vis_ft_dir.exists():
+        for old_png in vis_ft_dir.glob("*.png"):
+            old_png.unlink()
     vis_ft_dir.mkdir(parents=True, exist_ok=True)
-    for rec in verified_records:
+    for rec in test_records:
         tid = rec["task_id"]
         img = get_record_image(rec)
-        dets = detect_on_image(img, cnn_cls, cnn_reg, conf_thresh=args.conf_thresh, nms_iou=0.25)
+        dets = ft_test_dets[int(tid)]
         save_visual_inspection(img, dets, vis_ft_dir / f"t2_vis_ft_{tid}.png")
 
-    print(f"\nimages post fine-tuning saved in '{vis_ft_dir}/'.")
+    print(f"\n5 test images post fine-tuning saved in '{vis_ft_dir}/'.")
     print("plots saved in 'results/':")
     print("  - results/t2_finetune_losses.png")
     print("  - results/t2_metrics_comparison.png")
